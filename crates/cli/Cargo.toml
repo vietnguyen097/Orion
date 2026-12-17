@@ -1,0 +1,11 @@
+[package]
+name = "orion-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "orion-cli"
+path = "src/main.rs"
+
+[dependencies]
+orion-core = { path = "../core" }

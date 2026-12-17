@@ -1,0 +1,55 @@
+{
+ "name": "555",
+ "category": "Tương tự & Định thời",
+ "title": "IC định thời / tạo xung đơn (NE555)",
+ "package": "DIP8",
+ "family": "TIMER",
+ "verified": true,
+ "source": "Datasheet chuẩn",
+ "pins": [
+  {
+   "n": 1,
+   "name": "GND",
+   "kind": "gnd"
+  },
+  {
+   "n": 2,
+   "name": "TRIG",
+   "kind": "analog"
+  },
+  {
+   "n": 3,
+   "name": "OUT",
+   "kind": "out"
+  },
+  {
+   "n": 4,
+   "name": "RESET",
+   "kind": "analog"
+  },
+  {
+   "n": 5,
+   "name": "CTRL",
+   "kind": "analog"
+  },
+  {
+   "n": 6,
+   "name": "THRES",
+   "kind": "analog"
+  },
+  {
+   "n": 7,
+   "name": "DISCH",
+   "kind": "out_oc"
+  },
+  {
+   "n": 8,
+   "name": "VCC",
+   "kind": "vcc"
+  }
+ ],
+ "comb": {},
+ "enable": {},
+ "seq": null,
+ "behavior": "timer_555"
+}

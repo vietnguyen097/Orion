@@ -1,0 +1,16 @@
+[package]
+name = "orion-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "orion"
+path = "src/main.rs"
+
+[dependencies]
+orion-core = { path = "../core" }
+eframe = { version = "0.31", default-features = false, features = ["glow"] }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+resvg = "0.45"
+image = { version = "0.25", default-features = false, features = ["png"] }

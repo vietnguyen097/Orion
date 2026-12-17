@@ -1,0 +1,85 @@
+{
+ "name": "556",
+ "category": "Tương tự & Định thời",
+ "title": "IC định thời kép (2 bộ 555 bên trong)",
+ "package": "DIP14",
+ "family": "TIMER",
+ "verified": true,
+ "source": "Datasheet chuẩn",
+ "pins": [
+  {
+   "n": 1,
+   "name": "1DISCH",
+   "kind": "out_oc"
+  },
+  {
+   "n": 2,
+   "name": "1THRES",
+   "kind": "analog"
+  },
+  {
+   "n": 3,
+   "name": "1CTRL",
+   "kind": "analog"
+  },
+  {
+   "n": 4,
+   "name": "1RESET",
+   "kind": "analog"
+  },
+  {
+   "n": 5,
+   "name": "1OUT",
+   "kind": "out"
+  },
+  {
+   "n": 6,
+   "name": "1TRIG",
+   "kind": "analog"
+  },
+  {
+   "n": 7,
+   "name": "GND",
+   "kind": "gnd"
+  },
+  {
+   "n": 8,
+   "name": "2TRIG",
+   "kind": "analog"
+  },
+  {
+   "n": 9,
+   "name": "2OUT",
+   "kind": "out"
+  },
+  {
+   "n": 10,
+   "name": "2RESET",
+   "kind": "analog"
+  },
+  {
+   "n": 11,
+   "name": "2CTRL",
+   "kind": "analog"
+  },
+  {
+   "n": 12,
+   "name": "2THRES",
+   "kind": "analog"
+  },
+  {
+   "n": 13,
+   "name": "2DISCH",
+   "kind": "out_oc"
+  },
+  {
+   "n": 14,
+   "name": "VCC",
+   "kind": "vcc"
+  }
+ ],
+ "comb": {},
+ "enable": {},
+ "seq": null,
+ "behavior": "timer_556"
+}

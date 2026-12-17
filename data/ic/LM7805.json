@@ -1,0 +1,30 @@
+{
+ "name": "LM7805",
+ "category": "Ổn áp & Công suất",
+ "title": "IC ổn áp tuyến tính 5V (TO-220)",
+ "package": "TO220",
+ "family": "REG",
+ "verified": true,
+ "source": "Datasheet chuẩn",
+ "pins": [
+  {
+   "n": 1,
+   "name": "IN",
+   "kind": "analog"
+  },
+  {
+   "n": 2,
+   "name": "GND",
+   "kind": "gnd"
+  },
+  {
+   "n": 3,
+   "name": "OUT",
+   "kind": "analog"
+  }
+ ],
+ "comb": {},
+ "enable": {},
+ "seq": null,
+ "behavior": "reg_7805"
+}

@@ -1,0 +1,95 @@
+{
+ "name": "74HC75",
+ "category": "Chốt & Thanh ghi",
+ "title": "Chốt dữ liệu 4-bit (4-Bit D Latch)",
+ "package": "DIP16",
+ "family": "HC",
+ "verified": true,
+ "source": "Datasheet chuẩn",
+ "pins": [
+  {
+   "n": 1,
+   "name": "1QN",
+   "kind": "out"
+  },
+  {
+   "n": 2,
+   "name": "1D",
+   "kind": "in"
+  },
+  {
+   "n": 3,
+   "name": "2D",
+   "kind": "in"
+  },
+  {
+   "n": 4,
+   "name": "LE34",
+   "kind": "in"
+  },
+  {
+   "n": 5,
+   "name": "VCC",
+   "kind": "vcc"
+  },
+  {
+   "n": 6,
+   "name": "3D",
+   "kind": "in"
+  },
+  {
+   "n": 7,
+   "name": "4D",
+   "kind": "in"
+  },
+  {
+   "n": 8,
+   "name": "3QN",
+   "kind": "out"
+  },
+  {
+   "n": 9,
+   "name": "3Q",
+   "kind": "out"
+  },
+  {
+   "n": 10,
+   "name": "4Q",
+   "kind": "out"
+  },
+  {
+   "n": 11,
+   "name": "4QN",
+   "kind": "out"
+  },
+  {
+   "n": 12,
+   "name": "GND",
+   "kind": "gnd"
+  },
+  {
+   "n": 13,
+   "name": "LE12",
+   "kind": "in"
+  },
+  {
+   "n": 14,
+   "name": "2QN",
+   "kind": "out"
+  },
+  {
+   "n": 15,
+   "name": "2Q",
+   "kind": "out"
+  },
+  {
+   "n": 16,
+   "name": "1Q",
+   "kind": "out"
+  }
+ ],
+ "comb": {},
+ "enable": {},
+ "seq": null,
+ "behavior": "latch_4"
+}

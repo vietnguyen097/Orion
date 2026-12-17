@@ -1,0 +1,89 @@
+{
+ "name": "74LS02",
+ "category": "Cổng logic",
+ "title": "4 cổng NOR 2 ngõ vào",
+ "package": "DIP14",
+ "family": "LS",
+ "verified": true,
+ "source": "docs/datasheets/pins.csv (từ sn74ls02.pdf)",
+ "pins": [
+  {
+   "n": 1,
+   "name": "1Y",
+   "kind": "out"
+  },
+  {
+   "n": 2,
+   "name": "1A",
+   "kind": "in"
+  },
+  {
+   "n": 3,
+   "name": "1B",
+   "kind": "in"
+  },
+  {
+   "n": 4,
+   "name": "2Y",
+   "kind": "out"
+  },
+  {
+   "n": 5,
+   "name": "2A",
+   "kind": "in"
+  },
+  {
+   "n": 6,
+   "name": "2B",
+   "kind": "in"
+  },
+  {
+   "n": 7,
+   "name": "GND",
+   "kind": "gnd"
+  },
+  {
+   "n": 8,
+   "name": "3A",
+   "kind": "in"
+  },
+  {
+   "n": 9,
+   "name": "3B",
+   "kind": "in"
+  },
+  {
+   "n": 10,
+   "name": "3Y",
+   "kind": "out"
+  },
+  {
+   "n": 11,
+   "name": "4A",
+   "kind": "in"
+  },
+  {
+   "n": 12,
+   "name": "4B",
+   "kind": "in"
+  },
+  {
+   "n": 13,
+   "name": "4Y",
+   "kind": "out"
+  },
+  {
+   "n": 14,
+   "name": "VCC",
+   "kind": "vcc"
+  }
+ ],
+ "comb": {
+  "1Y": "!(1A | 1B)",
+  "2Y": "!(2A | 2B)",
+  "3Y": "!(3A | 3B)",
+  "4Y": "!(4A | 4B)"
+ },
+ "enable": {},
+ "seq": null
+}

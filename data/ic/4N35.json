@@ -1,0 +1,45 @@
+{
+ "name": "4N35",
+ "category": "Cách ly quang",
+ "title": "IC cách ly quang (Optocoupler)",
+ "package": "DIP6",
+ "family": "OPTO",
+ "verified": true,
+ "source": "Datasheet chuẩn",
+ "pins": [
+  {
+   "n": 1,
+   "name": "A",
+   "kind": "analog"
+  },
+  {
+   "n": 2,
+   "name": "K",
+   "kind": "analog"
+  },
+  {
+   "n": 3,
+   "name": "NC",
+   "kind": "nc"
+  },
+  {
+   "n": 4,
+   "name": "E",
+   "kind": "analog"
+  },
+  {
+   "n": 5,
+   "name": "C",
+   "kind": "analog"
+  },
+  {
+   "n": 6,
+   "name": "B",
+   "kind": "analog"
+  }
+ ],
+ "comb": {},
+ "enable": {},
+ "seq": null,
+ "behavior": "opto_4n35"
+}

@@ -1,0 +1,85 @@
+{
+ "name": "74HC93",
+ "category": "Bộ đếm",
+ "title": "Bộ đếm nhị phân 4-bit (Ripple Counter)",
+ "package": "DIP14",
+ "family": "HC",
+ "verified": true,
+ "source": "Datasheet chuẩn",
+ "pins": [
+  {
+   "n": 1,
+   "name": "CP1",
+   "kind": "in"
+  },
+  {
+   "n": 2,
+   "name": "MR1",
+   "kind": "in"
+  },
+  {
+   "n": 3,
+   "name": "MR2",
+   "kind": "in"
+  },
+  {
+   "n": 4,
+   "name": "NC1",
+   "kind": "nc"
+  },
+  {
+   "n": 5,
+   "name": "VCC",
+   "kind": "vcc"
+  },
+  {
+   "n": 6,
+   "name": "NC2",
+   "kind": "nc"
+  },
+  {
+   "n": 7,
+   "name": "NC3",
+   "kind": "nc"
+  },
+  {
+   "n": 8,
+   "name": "Q2",
+   "kind": "out"
+  },
+  {
+   "n": 9,
+   "name": "Q1",
+   "kind": "out"
+  },
+  {
+   "n": 10,
+   "name": "GND",
+   "kind": "gnd"
+  },
+  {
+   "n": 11,
+   "name": "Q3",
+   "kind": "out"
+  },
+  {
+   "n": 12,
+   "name": "Q0",
+   "kind": "out"
+  },
+  {
+   "n": 13,
+   "name": "NC4",
+   "kind": "nc"
+  },
+  {
+   "n": 14,
+   "name": "CP0",
+   "kind": "in"
+  }
+ ],
+ "comb": {},
+ "enable": {},
+ "seq": null,
+ "behavior": "counter_93"
+}

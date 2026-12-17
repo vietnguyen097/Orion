@@ -1,0 +1,55 @@
+{
+ "name": "LM393",
+ "category": "Tương tự & Định thời",
+ "title": "IC so sánh điện áp 2 kênh (Open-Collector)",
+ "package": "DIP8",
+ "family": "COMP",
+ "verified": true,
+ "source": "Datasheet chuẩn",
+ "pins": [
+  {
+   "n": 1,
+   "name": "1OUT",
+   "kind": "out_oc"
+  },
+  {
+   "n": 2,
+   "name": "1IN-",
+   "kind": "analog"
+  },
+  {
+   "n": 3,
+   "name": "1IN+",
+   "kind": "analog"
+  },
+  {
+   "n": 4,
+   "name": "GND",
+   "kind": "gnd"
+  },
+  {
+   "n": 5,
+   "name": "2IN+",
+   "kind": "analog"
+  },
+  {
+   "n": 6,
+   "name": "2IN-",
+   "kind": "analog"
+  },
+  {
+   "n": 7,
+   "name": "2OUT",
+   "kind": "out_oc"
+  },
+  {
+   "n": 8,
+   "name": "VCC",
+   "kind": "vcc"
+  }
+ ],
+ "comb": {},
+ "enable": {},
+ "seq": null,
+ "behavior": "comp_393"
+}

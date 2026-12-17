@@ -1,0 +1,30 @@
+{
+ "name": "AMS1117-5.0",
+ "category": "Ổn áp & Công suất",
+ "title": "IC ổn áp tuyến tính LDO 5.0V (SOT-223)",
+ "package": "SOT223",
+ "family": "REG",
+ "verified": true,
+ "source": "Datasheet chuẩn",
+ "pins": [
+  {
+   "n": 1,
+   "name": "GND",
+   "kind": "gnd"
+  },
+  {
+   "n": 2,
+   "name": "OUT",
+   "kind": "analog"
+  },
+  {
+   "n": 3,
+   "name": "IN",
+   "kind": "analog"
+  }
+ ],
+ "comb": {},
+ "enable": {},
+ "seq": null,
+ "behavior": "reg_1117_50"
+}

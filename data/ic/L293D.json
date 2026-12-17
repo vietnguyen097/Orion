@@ -1,0 +1,95 @@
+{
+ "name": "L293D",
+ "category": "Ổn áp & Công suất",
+ "title": "IC cầu H kép điều khiển động cơ DC / bước",
+ "package": "DIP16",
+ "family": "DRIVER",
+ "verified": true,
+ "source": "Datasheet chuẩn",
+ "pins": [
+  {
+   "n": 1,
+   "name": "1,2EN",
+   "kind": "in"
+  },
+  {
+   "n": 2,
+   "name": "1A",
+   "kind": "in"
+  },
+  {
+   "n": 3,
+   "name": "1Y",
+   "kind": "out"
+  },
+  {
+   "n": 4,
+   "name": "GND1",
+   "kind": "gnd"
+  },
+  {
+   "n": 5,
+   "name": "GND2",
+   "kind": "gnd"
+  },
+  {
+   "n": 6,
+   "name": "2Y",
+   "kind": "out"
+  },
+  {
+   "n": 7,
+   "name": "2A",
+   "kind": "in"
+  },
+  {
+   "n": 8,
+   "name": "VCC2",
+   "kind": "analog"
+  },
+  {
+   "n": 9,
+   "name": "3,4EN",
+   "kind": "in"
+  },
+  {
+   "n": 10,
+   "name": "3A",
+   "kind": "in"
+  },
+  {
+   "n": 11,
+   "name": "3Y",
+   "kind": "out"
+  },
+  {
+   "n": 12,
+   "name": "GND3",
+   "kind": "gnd"
+  },
+  {
+   "n": 13,
+   "name": "GND4",
+   "kind": "gnd"
+  },
+  {
+   "n": 14,
+   "name": "4Y",
+   "kind": "out"
+  },
+  {
+   "n": 15,
+   "name": "4A",
+   "kind": "in"
+  },
+  {
+   "n": 16,
+   "name": "VCC1",
+   "kind": "vcc"
+  }
+ ],
+ "comb": {},
+ "enable": {},
+ "seq": null,
+ "behavior": "hbridge_l293d"
+}

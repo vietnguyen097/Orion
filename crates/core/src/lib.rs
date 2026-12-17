@@ -1,0 +1,22 @@
+//! Lõi mô phỏng Orion (không GUI): chạy Verilator qua WSL, đọc VCD, mô hình DE2 ảo, mạch số + breadboard.
+pub mod breadboard;
+pub mod circuit;
+pub mod cosim;
+pub mod de2;
+pub mod exam;
+pub mod hdl;
+pub mod hdl_lab;
+pub mod ic;
+pub mod ic_behav;
+pub mod lcd;
+pub mod lab;
+pub mod logic;
+pub mod logic_min;
+pub mod prelab;
+pub mod quartus;
+pub mod seq;
+pub mod sim;
+pub mod sv_sim;
+pub mod uno_sim;
+pub mod vcd;
+pub mod wsl;

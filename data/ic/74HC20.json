@@ -1,0 +1,87 @@
+{
+ "name": "74HC20",
+ "category": "Cổng logic",
+ "title": "2 cổng NAND 4 ngõ vào (CMOS)",
+ "package": "DIP14",
+ "family": "HC",
+ "verified": true,
+ "source": "Datasheet chuẩn",
+ "pins": [
+  {
+   "n": 1,
+   "name": "1A",
+   "kind": "in"
+  },
+  {
+   "n": 2,
+   "name": "1B",
+   "kind": "in"
+  },
+  {
+   "n": 3,
+   "name": "NC1",
+   "kind": "nc"
+  },
+  {
+   "n": 4,
+   "name": "1C",
+   "kind": "in"
+  },
+  {
+   "n": 5,
+   "name": "1D",
+   "kind": "in"
+  },
+  {
+   "n": 6,
+   "name": "1Y",
+   "kind": "out"
+  },
+  {
+   "n": 7,
+   "name": "GND",
+   "kind": "gnd"
+  },
+  {
+   "n": 8,
+   "name": "2Y",
+   "kind": "out"
+  },
+  {
+   "n": 9,
+   "name": "2A",
+   "kind": "in"
+  },
+  {
+   "n": 10,
+   "name": "2B",
+   "kind": "in"
+  },
+  {
+   "n": 11,
+   "name": "NC2",
+   "kind": "nc"
+  },
+  {
+   "n": 12,
+   "name": "2C",
+   "kind": "in"
+  },
+  {
+   "n": 13,
+   "name": "2D",
+   "kind": "in"
+  },
+  {
+   "n": 14,
+   "name": "VCC",
+   "kind": "vcc"
+  }
+ ],
+ "comb": {
+  "1Y": "!(1A & 1B & 1C & 1D)",
+  "2Y": "!(2A & 2B & 2C & 2D)"
+ },
+ "enable": {},
+ "seq": null
+}

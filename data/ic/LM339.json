@@ -1,0 +1,85 @@
+{
+ "name": "LM339",
+ "category": "Tương tự & Định thời",
+ "title": "IC so sánh điện áp 4 kênh (Open-Collector)",
+ "package": "DIP14",
+ "family": "COMP",
+ "verified": true,
+ "source": "Datasheet chuẩn",
+ "pins": [
+  {
+   "n": 1,
+   "name": "2OUT",
+   "kind": "out_oc"
+  },
+  {
+   "n": 2,
+   "name": "1OUT",
+   "kind": "out_oc"
+  },
+  {
+   "n": 3,
+   "name": "VCC",
+   "kind": "vcc"
+  },
+  {
+   "n": 4,
+   "name": "1IN-",
+   "kind": "analog"
+  },
+  {
+   "n": 5,
+   "name": "1IN+",
+   "kind": "analog"
+  },
+  {
+   "n": 6,
+   "name": "2IN-",
+   "kind": "analog"
+  },
+  {
+   "n": 7,
+   "name": "2IN+",
+   "kind": "analog"
+  },
+  {
+   "n": 8,
+   "name": "3IN-",
+   "kind": "analog"
+  },
+  {
+   "n": 9,
+   "name": "3IN+",
+   "kind": "analog"
+  },
+  {
+   "n": 10,
+   "name": "4IN-",
+   "kind": "analog"
+  },
+  {
+   "n": 11,
+   "name": "4IN+",
+   "kind": "analog"
+  },
+  {
+   "n": 12,
+   "name": "GND",
+   "kind": "gnd"
+  },
+  {
+   "n": 13,
+   "name": "4OUT",
+   "kind": "out_oc"
+  },
+  {
+   "n": 14,
+   "name": "3OUT",
+   "kind": "out_oc"
+  }
+ ],
+ "comb": {},
+ "enable": {},
+ "seq": null,
+ "behavior": "comp_339"
+}

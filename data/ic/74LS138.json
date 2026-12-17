@@ -1,0 +1,103 @@
+{
+ "name": "74LS138",
+ "category": "Giải mã / chọn kênh / cộng",
+ "title": "Giải mã 3→8, ngõ ra tích cực thấp",
+ "package": "DIP16",
+ "family": "LS",
+ "verified": true,
+ "source": "docs/datasheets/pins.csv (từ sn74ls138.pdf)",
+ "pins": [
+  {
+   "n": 1,
+   "name": "A",
+   "kind": "in"
+  },
+  {
+   "n": 2,
+   "name": "B",
+   "kind": "in"
+  },
+  {
+   "n": 3,
+   "name": "C",
+   "kind": "in"
+  },
+  {
+   "n": 4,
+   "name": "G2A",
+   "kind": "in"
+  },
+  {
+   "n": 5,
+   "name": "G2B",
+   "kind": "in"
+  },
+  {
+   "n": 6,
+   "name": "G1",
+   "kind": "in"
+  },
+  {
+   "n": 7,
+   "name": "Y7",
+   "kind": "out"
+  },
+  {
+   "n": 8,
+   "name": "GND",
+   "kind": "gnd"
+  },
+  {
+   "n": 9,
+   "name": "Y6",
+   "kind": "out"
+  },
+  {
+   "n": 10,
+   "name": "Y5",
+   "kind": "out"
+  },
+  {
+   "n": 11,
+   "name": "Y4",
+   "kind": "out"
+  },
+  {
+   "n": 12,
+   "name": "Y3",
+   "kind": "out"
+  },
+  {
+   "n": 13,
+   "name": "Y2",
+   "kind": "out"
+  },
+  {
+   "n": 14,
+   "name": "Y1",
+   "kind": "out"
+  },
+  {
+   "n": 15,
+   "name": "Y0",
+   "kind": "out"
+  },
+  {
+   "n": 16,
+   "name": "VCC",
+   "kind": "vcc"
+  }
+ ],
+ "comb": {
+  "Y0": "!(G1 & !G2A & !G2B & (!C & !B & !A))",
+  "Y1": "!(G1 & !G2A & !G2B & (!C & !B & A))",
+  "Y2": "!(G1 & !G2A & !G2B & (!C & B & !A))",
+  "Y3": "!(G1 & !G2A & !G2B & (!C & B & A))",
+  "Y4": "!(G1 & !G2A & !G2B & (C & !B & !A))",
+  "Y5": "!(G1 & !G2A & !G2B & (C & !B & A))",
+  "Y6": "!(G1 & !G2A & !G2B & (C & B & !A))",
+  "Y7": "!(G1 & !G2A & !G2B & (C & B & A))"
+ },
+ "enable": {},
+ "seq": null
+}

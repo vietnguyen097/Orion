@@ -1,0 +1,55 @@
+{
+ "name": "741",
+ "category": "Tương tự & Định thời",
+ "title": "IC khuếch đại thuật toán (Op-Amp)",
+ "package": "DIP8",
+ "family": "ANALOG",
+ "verified": true,
+ "source": "Datasheet chuẩn",
+ "pins": [
+  {
+   "n": 1,
+   "name": "OS1",
+   "kind": "analog"
+  },
+  {
+   "n": 2,
+   "name": "IN-",
+   "kind": "analog"
+  },
+  {
+   "n": 3,
+   "name": "IN+",
+   "kind": "analog"
+  },
+  {
+   "n": 4,
+   "name": "V-",
+   "kind": "analog"
+  },
+  {
+   "n": 5,
+   "name": "OS2",
+   "kind": "analog"
+  },
+  {
+   "n": 6,
+   "name": "OUT",
+   "kind": "analog"
+  },
+  {
+   "n": 7,
+   "name": "V+",
+   "kind": "analog"
+  },
+  {
+   "n": 8,
+   "name": "NC",
+   "kind": "nc"
+  }
+ ],
+ "comb": {},
+ "enable": {},
+ "seq": null,
+ "behavior": "opamp_741"
+}

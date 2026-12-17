@@ -1,0 +1,100 @@
+{
+ "name": "74HC283",
+ "category": "Giải mã / chọn kênh / cộng",
+ "title": "Bộ cộng nhị phân 4-bit (CMOS)",
+ "package": "DIP16",
+ "family": "HC",
+ "verified": true,
+ "source": "Datasheet chuẩn",
+ "pins": [
+  {
+   "n": 1,
+   "name": "S2",
+   "kind": "out"
+  },
+  {
+   "n": 2,
+   "name": "B2",
+   "kind": "in"
+  },
+  {
+   "n": 3,
+   "name": "A2",
+   "kind": "in"
+  },
+  {
+   "n": 4,
+   "name": "S1",
+   "kind": "out"
+  },
+  {
+   "n": 5,
+   "name": "A1",
+   "kind": "in"
+  },
+  {
+   "n": 6,
+   "name": "B1",
+   "kind": "in"
+  },
+  {
+   "n": 7,
+   "name": "C0",
+   "kind": "in"
+  },
+  {
+   "n": 8,
+   "name": "GND",
+   "kind": "gnd"
+  },
+  {
+   "n": 9,
+   "name": "C4",
+   "kind": "out"
+  },
+  {
+   "n": 10,
+   "name": "S4",
+   "kind": "out"
+  },
+  {
+   "n": 11,
+   "name": "B4",
+   "kind": "in"
+  },
+  {
+   "n": 12,
+   "name": "A4",
+   "kind": "in"
+  },
+  {
+   "n": 13,
+   "name": "S3",
+   "kind": "out"
+  },
+  {
+   "n": 14,
+   "name": "A3",
+   "kind": "in"
+  },
+  {
+   "n": 15,
+   "name": "B3",
+   "kind": "in"
+  },
+  {
+   "n": 16,
+   "name": "VCC",
+   "kind": "vcc"
+  }
+ ],
+ "comb": {
+  "S1": "A1 ^ B1 ^ C0",
+  "S2": "A2 ^ B2 ^ ((A1 & B1) | (C0 & (A1 ^ B1)))",
+  "S3": "A3 ^ B3 ^ ((A2 & B2) | (((A1 & B1) | (C0 & (A1 ^ B1))) & (A2 ^ B2)))",
+  "S4": "A4 ^ B4 ^ ((A3 & B3) | (((A2 & B2) | (((A1 & B1) | (C0 & (A1 ^ B1))) & (A2 ^ B2))) & (A3 ^ B3)))",
+  "C4": "((A4 & B4) | (((A3 & B3) | (((A2 & B2) | (((A1 & B1) | (C0 & (A1 ^ B1))) & (A2 ^ B2))) & (A3 ^ B3))) & (A4 ^ B4)))"
+ },
+ "enable": {},
+ "seq": null
+}
