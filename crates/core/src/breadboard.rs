@@ -2,7 +2,7 @@
 //!
 //! Bố cục (giống breadboard 830 lỗ phổ biến): 63 cột x hàng a..e (trên) và f..j (dưới), rãnh giữa cho IC DIP.
 //! Mỗi cột có hai dải: a-e nối với nhau, f-j nối với nhau. 4 ray nguồn chạy suốt chiều dài.
-use crate::circuit::{Circuit, LedColor, Net, Part};
+use crate::circuit::{Circuit, LcdColor, LcdSize, LedColor, Net, Part};
 use crate::de2::BoardKind;
 use crate::ic::IcLib;
 use crate::logic::Logic;
@@ -79,6 +79,8 @@ pub enum Hole {
     Supply { board: u8, pin: u8 },
     /// Máy phát xung trên bàn: `board` 0..7, `pin`: 0=OUT, 1=GND.
     Gen { board: u8, pin: u8 },
+    /// Đồng hồ vạn năng VOM: `board` 0..7, `pin`: 0=A/mA, 1=COM, 2=V/Ω.
+    Vom { board: u8, pin: u8 },
     /// Chân của linh kiện đặt tự do ngoài breadboard: `id` trong `Board::free_parts`, `pin` (0-based).
     Free { id: u16, pin: u8 },
 }
@@ -97,6 +99,7 @@ impl Hole {
             | Hole::Scope { .. }
             | Hole::Supply { .. }
             | Hole::Gen { .. }
+            | Hole::Vom { .. }
             | Hole::Free { .. } => None,
         }
     }
@@ -197,6 +200,11 @@ impl Hole {
                 let pname = match pin { 0 => "CH1", 1 => "CH2", 2 => "TRIG", 3 => "GND", _ => "?" };
                 format!("{pfx}:{pname}")
             }
+            Hole::Vom { board, pin } => {
+                let pfx = if board == 0 { "VOM".to_string() } else { format!("VOM{}", board + 1) };
+                let pname = match pin { 0 => "A", 1 => "COM", 2 => "V/Ω", _ => "?" };
+                format!("{pfx}:{pname}")
+            }
             Hole::Supply { board, pin } => {
                 let pfx = if board == 0 { "DC".to_string() } else { format!("DC{}", board + 1) };
                 format!("{pfx}:{}", if pin == 0 { "+" } else { "−" })
@@ -228,6 +236,32 @@ fn default_true() -> bool {
     true
 }
 
+fn default_i2c_addr() -> u8 {
+    0x27
+}
+
+fn default_lcd_i2c_color() -> LcdColor {
+    LcdColor::Blue
+}
+
+pub fn default_lcd_i2c_contrast() -> f64 {
+    0.70
+}
+
+fn deserialize_free_kind<'de, D>(de: D) -> Result<FreePartKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(de)?;
+    if v.as_str() == Some("Lcd") {
+        return Ok(FreePartKind::Lcd {
+            size: LcdSize::C16x2,
+            color: LcdColor::Green,
+        });
+    }
+    serde_json::from_value(v).map_err(serde::de::Error::custom)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Placed {
     Wire {
@@ -257,7 +291,27 @@ pub enum Placed {
         common_anode: bool,
     },
     Pot { col: u16, row: u8, ohms: f64, pos: f64 },
-    Lcd { col: u16, row: u8 },
+    Lcd {
+        col: u16,
+        row: u8,
+        #[serde(default)]
+        size: LcdSize,
+        #[serde(default)]
+        color: LcdColor,
+    },
+    LcdI2c {
+        col: u16,
+        row: u8,
+        #[serde(default = "default_i2c_addr")]
+        addr: u8,
+        #[serde(default)]
+        size: LcdSize,
+        #[serde(default = "default_lcd_i2c_color")]
+        color: LcdColor,
+        #[serde(default = "default_lcd_i2c_contrast")]
+        contrast: f64,
+    },
+    Bjt { col: u16, row: u8, pnp: bool },
     Button { col: u16, pressed: bool },
 }
 
@@ -327,6 +381,29 @@ pub fn lcd_pins(col: u16, row: u8) -> Vec<Hole> {
     (0..16u8).map(|i| Hole::main_at(b, c + i, row)).collect()
 }
 
+/// 4 chân liền nhau của module LCD 16x2 I2C: [GND, VCC, SDA, SCL].
+pub fn lcd_i2c_pins(col: u16, row: u8) -> [Hole; 4] {
+    let b = (col / 64) as u8;
+    let c = (col % 64) as u8;
+    [
+        Hole::main_at(b, c, row),
+        Hole::main_at(b, c + 1, row),
+        Hole::main_at(b, c + 2, row),
+        Hole::main_at(b, c + 3, row),
+    ]
+}
+
+/// 3 chân của transistor TO-126 (BD139/BD140): 1=Emitter, 2=Collector, 3=Base.
+pub fn bjt_pins(col: u16, row: u8) -> [Hole; 3] {
+    let b = (col / 64) as u8;
+    let c = (col % 64) as u8;
+    [
+        Hole::main_at(b, c, row),
+        Hole::main_at(b, c + 1, row),
+        Hole::main_at(b, c + 2, row),
+    ]
+}
+
 /// 4 chân của nút bấm vắt qua rãnh giữa.
 pub fn button_pins(col: u16) -> [Hole; 4] {
     let b = (col / 64) as u8;
@@ -355,12 +432,29 @@ pub enum FreePartKind {
         #[serde(default = "default_true")]
         common_anode: bool,
     },
-    Lcd,
+    Lcd {
+        #[serde(default)]
+        size: LcdSize,
+        #[serde(default)]
+        color: LcdColor,
+    },
+    LcdI2c {
+        #[serde(default = "default_i2c_addr")]
+        addr: u8,
+        #[serde(default)]
+        size: LcdSize,
+        #[serde(default = "default_lcd_i2c_color")]
+        color: LcdColor,
+        #[serde(default = "default_lcd_i2c_contrast")]
+        contrast: f64,
+    },
+    Bjt { pnp: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FreePart {
     pub id: u16,
+    #[serde(deserialize_with = "deserialize_free_kind")]
     pub kind: FreePartKind,
     pub x: f32,
     pub y: f32,
@@ -386,7 +480,9 @@ pub fn ordered_pins(p: &Placed, lib: &IcLib) -> Option<Vec<Hole>> {
             Some((1..=n).map(|q| dip_pin_hole(n, *col, *flip, q)).collect())
         }
         Placed::SevenSeg { col, .. } => Some(seven_seg_pins(*col).to_vec()),
-        Placed::Lcd { col, row } => Some(lcd_pins(*col, *row)),
+        Placed::Lcd { col, row, .. } => Some(lcd_pins(*col, *row)),
+        Placed::LcdI2c { col, row, .. } => Some(lcd_i2c_pins(*col, *row).to_vec()),
+        Placed::Bjt { col, row, .. } => Some(bjt_pins(*col, *row).to_vec()),
         _ => None,
     }
 }
@@ -410,7 +506,16 @@ impl FreePart {
                 color: *color,
                 common_anode: *common_anode,
             },
-            FreePartKind::Lcd => Placed::Lcd { col: cu, row: 3 },
+            FreePartKind::Lcd { size, color } => Placed::Lcd { col: cu, row: 3, size: *size, color: *color },
+            FreePartKind::LcdI2c { addr, size, color, contrast } => Placed::LcdI2c {
+                col: cu,
+                row: 3,
+                addr: *addr,
+                size: *size,
+                color: *color,
+                contrast: *contrast,
+            },
+            FreePartKind::Bjt { pnp } => Placed::Bjt { col: cu, row: 3, pnp: *pnp },
         };
         let pins = ordered_pins(&placed, lib)?;
         Some((placed, pins))
@@ -426,7 +531,9 @@ impl FreePart {
             FreePartKind::Dip { positions, .. } => positions.saturating_mul(2),
             FreePartKind::Ic { kind } => lib.get(kind).map(|ic| ic.n_pins() as u8).unwrap_or(14),
             FreePartKind::SevenSeg { .. } => 10,
-            FreePartKind::Lcd => 16,
+            FreePartKind::Lcd { .. } => 16,
+            FreePartKind::LcdI2c { .. } => 4,
+            FreePartKind::Bjt { .. } => 3,
         }
     }
 }
@@ -487,6 +594,7 @@ enum NodeKey {
     Scope(u8, u8),
     Supply(u8, u8),
     Gen(u8, u8),
+    Vom(u8, u8),
     Free(u16, u8),
 }
 
@@ -505,6 +613,7 @@ fn node_key(h: Hole) -> NodeKey {
         Hole::Scope { board, pin } => NodeKey::Scope(board, pin),
         Hole::Supply { board, pin } => NodeKey::Supply(board, pin),
         Hole::Gen { board, pin } => NodeKey::Gen(board, pin),
+        Hole::Vom { board, pin } => NodeKey::Vom(board, pin),
         Hole::Free { id, pin } => NodeKey::Free(id, pin),
     }
 }
@@ -588,6 +697,11 @@ fn check_hole(h: Hole) -> Result<(), String> {
                 return Err(format!("Chân Scope {} không hợp lệ.", h.name()));
             }
         }
+        Hole::Vom { board, pin } => {
+            if board >= 8 || pin > 2 {
+                return Err(format!("Chân VOM {} không hợp lệ.", h.name()));
+            }
+        }
         Hole::Supply { board, pin } => {
             if board >= 8 || pin > 1 {
                 return Err(format!("Chân Nguồn DC {} không hợp lệ.", h.name()));
@@ -643,11 +757,23 @@ impl Board {
                 }
                 pot_pins(*col, *row).to_vec()
             }
-            Placed::Lcd { col, row } => {
+            Placed::Lcd { col, row, size, .. } => {
                 if (*col % 64) + 16 > COLS as u16 || *row >= ROWS {
-                    return Err("LCD 16×2 (16 chân) vượt quá mép phải breadboard.".into());
+                    return Err(format!("{} (16 chân) vượt quá mép phải breadboard.", size.label()));
                 }
                 lcd_pins(*col, *row)
+            }
+            Placed::LcdI2c { col, row, .. } => {
+                if (*col % 64) + 4 > COLS as u16 || *row >= ROWS {
+                    return Err("LCD I2C (4 chân) vượt quá mép phải breadboard.".into());
+                }
+                lcd_i2c_pins(*col, *row).to_vec()
+            }
+            Placed::Bjt { col, row, .. } => {
+                if (*col % 64) + 3 > COLS as u16 || *row >= ROWS {
+                    return Err("Transistor vượt quá phạm vi breadboard.".into());
+                }
+                bjt_pins(*col, *row).to_vec()
             }
             Placed::Button { col, .. } => {
                 if (*col % 64) + 3 > COLS as u16 {
@@ -702,6 +828,8 @@ impl Board {
                     | Placed::SevenSeg { .. }
                     | Placed::Pot { .. }
                     | Placed::Lcd { .. }
+                    | Placed::LcdI2c { .. }
+                    | Placed::Bjt { .. }
                     | Placed::Button { .. }
             )
         };
@@ -873,7 +1001,7 @@ impl Board {
                     pos,
                 }
             }
-            Placed::Lcd { col, row } => {
+            Placed::Lcd { col, row, size, color } => {
                 let (tb, tc, tr) = match to {
                     Hole::Main { col, row } => (0, col, row),
                     Hole::ExtMain { board, col, row } => (board, col, row),
@@ -893,6 +1021,57 @@ impl Board {
                 Placed::Lcd {
                     col: tb as u16 * 64 + nc as u16,
                     row: (row as i16 + dr).clamp(0, (ROWS - 1) as i16) as u8,
+                    size,
+                    color,
+                }
+            }
+            Placed::LcdI2c { col, row, addr, size, color, contrast } => {
+                let (tb, tc, tr) = match to {
+                    Hole::Main { col, row } => (0, col, row),
+                    Hole::ExtMain { board, col, row } => (board, col, row),
+                    _ => return Err("Chỉ có thể dời LCD I2C trên vùng lỗ giữa.".into()),
+                };
+                let (_, fc, fr) = match from {
+                    Hole::Main { col, row } => (0, col, row),
+                    Hole::ExtMain { board, col, row } => (board, col, row),
+                    _ => return Err("Vị trí nguồn không hợp lệ.".into()),
+                };
+                let dc = tc as i16 - fc as i16;
+                let dr = tr as i16 - fr as i16;
+                let nc = (col % 64) as i16 + dc;
+                if nc < 0 || nc + 4 > COLS as i16 {
+                    return Err("Vị trí mới nằm ngoài breadboard.".into());
+                }
+                Placed::LcdI2c {
+                    col: tb as u16 * 64 + nc as u16,
+                    row: (row as i16 + dr).clamp(0, (ROWS - 1) as i16) as u8,
+                    addr,
+                    size,
+                    color,
+                    contrast,
+                }
+            }
+            Placed::Bjt { col, row, pnp } => {
+                let (tb, tc, tr) = match to {
+                    Hole::Main { col, row } => (0, col, row),
+                    Hole::ExtMain { board, col, row } => (board, col, row),
+                    _ => return Err("Chỉ có thể dời transistor trên vùng lỗ giữa.".into()),
+                };
+                let (_, fc, fr) = match from {
+                    Hole::Main { col, row } => (0, col, row),
+                    Hole::ExtMain { board, col, row } => (board, col, row),
+                    _ => return Err("Vị trí nguồn không hợp lệ.".into()),
+                };
+                let dc = tc as i16 - fc as i16;
+                let dr = tr as i16 - fr as i16;
+                let nc = (col % 64) as i16 + dc;
+                if nc < 0 || nc + 3 > COLS as i16 {
+                    return Err("Vị trí mới nằm ngoài breadboard.".into());
+                }
+                Placed::Bjt {
+                    col: tb as u16 * 64 + nc as u16,
+                    row: (row as i16 + dr).clamp(0, (ROWS - 1) as i16) as u8,
+                    pnp,
                 }
             }
             _ => return Err("Không hỗ trợ kéo dời linh kiện này.".into()),
@@ -976,12 +1155,26 @@ impl Board {
                 }
                 Ok(Placed::Pot { col: shift_col_span(col, 3)?, row: nr as u8, ohms, pos })
             }
-            Placed::Lcd { col, row } => {
+            Placed::Lcd { col, row, size, color } => {
                 let nr = row as i16 + dr;
                 if nr < 0 || nr >= ROWS as i16 {
                     return Err("Vị trí mới nằm ngoài breadboard.".into());
                 }
-                Ok(Placed::Lcd { col: shift_col_span(col, 16)?, row: nr as u8 })
+                Ok(Placed::Lcd { col: shift_col_span(col, 16)?, row: nr as u8, size, color })
+            }
+            Placed::LcdI2c { col, row, addr, size, color, contrast } => {
+                let nr = row as i16 + dr;
+                if nr < 0 || nr >= ROWS as i16 {
+                    return Err("Vị trí mới nằm ngoài breadboard.".into());
+                }
+                Ok(Placed::LcdI2c { col: shift_col_span(col, 4)?, row: nr as u8, addr, size, color, contrast })
+            }
+            Placed::Bjt { col, row, pnp } => {
+                let nr = row as i16 + dr;
+                if nr < 0 || nr >= ROWS as i16 {
+                    return Err("Vị trí mới nằm ngoài breadboard.".into());
+                }
+                Ok(Placed::Bjt { col: shift_col_span(col, 3)?, row: nr as u8, pnp })
             }
             Placed::Supply { plus, minus, volts, on } => Ok(Placed::Supply { plus: shift(plus)?, minus: shift(minus)?, volts, on }),
             Placed::Generator { out, gnd, freq, vpp, offset, on, wave } => Ok(Placed::Generator {
@@ -1269,10 +1462,36 @@ impl Board {
                         pos: *pos,
                     });
                 }
-                Placed::Lcd { col, row } => {
+                Placed::Lcd { col, row, size, .. } => {
                     let ps = lcd_pins(*col, *row).into_iter().map(&net_of).collect();
                     indices.push(circuit.parts.len());
-                    circuit.parts.push(Part::Lcd { pins: ps, label: "LCD16x2".into() });
+                    circuit.parts.push(Part::Lcd {
+                        pins: ps,
+                        size: *size,
+                        label: size.label().into(),
+                    });
+                }
+                Placed::LcdI2c { col, row, addr, size, contrast, .. } => {
+                    let ps = lcd_i2c_pins(*col, *row).into_iter().map(&net_of).collect();
+                    indices.push(circuit.parts.len());
+                    circuit.parts.push(Part::LcdI2c {
+                        pins: ps,
+                        addr: *addr,
+                        size: *size,
+                        contrast: *contrast,
+                        label: format!("{} I2C", size.label()),
+                    });
+                }
+                Placed::Bjt { col, row, pnp } => {
+                    let ps = bjt_pins(*col, *row);
+                    indices.push(circuit.parts.len());
+                    circuit.parts.push(Part::Bjt {
+                        e: net_of(ps[0]),
+                        c: net_of(ps[1]),
+                        b: net_of(ps[2]),
+                        pnp: *pnp,
+                        label: if *pnp { "BD140".into() } else { "BD139".into() },
+                    });
                 }
                 Placed::Button { col, pressed } => {
                     let ps = button_pins(*col);
@@ -1369,10 +1588,35 @@ impl Board {
                         });
                     }
                 }
-                FreePartKind::Lcd => {
+                FreePartKind::Lcd { size, .. } => {
                     let pins = (0..16u8).map(pin_net).collect();
                     indices.push(circuit.parts.len());
-                    circuit.parts.push(Part::Lcd { pins, label: "LCD16x2".into() });
+                    circuit.parts.push(Part::Lcd {
+                        pins,
+                        size: *size,
+                        label: size.label().into(),
+                    });
+                }
+                FreePartKind::LcdI2c { addr, size, contrast, .. } => {
+                    let pins = (0..4u8).map(pin_net).collect();
+                    indices.push(circuit.parts.len());
+                    circuit.parts.push(Part::LcdI2c {
+                        pins,
+                        addr: *addr,
+                        size: *size,
+                        contrast: *contrast,
+                        label: format!("{} I2C", size.label()),
+                    });
+                }
+                FreePartKind::Bjt { pnp } => {
+                    indices.push(circuit.parts.len());
+                    circuit.parts.push(Part::Bjt {
+                        e: pin_net(0),
+                        c: pin_net(1),
+                        b: pin_net(2),
+                        pnp: *pnp,
+                        label: if *pnp { "BD140".into() } else { "BD139".into() },
+                    });
                 }
             }
             free_map.insert(fp.id, indices);
@@ -1617,5 +1861,47 @@ mod tests {
         let built = board.build(&lib).unwrap();
         assert_eq!(built.servo.len(), 1);
         assert_eq!(built.hcsr04.len(), 1);
+    }
+
+    #[test]
+    fn lcd_legacy_json_and_2004_roundtrip() {
+        let legacy_placed: Placed = serde_json::from_str(r#"{"Lcd":{"col":5,"row":3}}"#).unwrap();
+        assert_eq!(
+            legacy_placed,
+            Placed::Lcd { col: 5, row: 3, size: LcdSize::C16x2, color: LcdColor::Green }
+        );
+        let legacy_i2c: Placed = serde_json::from_str(r#"{"LcdI2c":{"col":5,"row":3,"addr":39}}"#).unwrap();
+        assert_eq!(
+            legacy_i2c,
+            Placed::LcdI2c {
+                col: 5,
+                row: 3,
+                addr: 39,
+                size: LcdSize::C16x2,
+                color: LcdColor::Blue,
+                contrast: 0.70,
+            }
+        );
+        let legacy_free: FreePart = serde_json::from_str(r#"{"id":1,"kind":"Lcd","x":10.0,"y":20.0,"rot":0}"#).unwrap();
+        assert_eq!(
+            legacy_free.kind,
+            FreePartKind::Lcd { size: LcdSize::C16x2, color: LcdColor::Green }
+        );
+
+        let fp_2004 = FreePart {
+            id: 2,
+            kind: FreePartKind::LcdI2c {
+                addr: 0x26,
+                size: LcdSize::C20x4,
+                color: LcdColor::Green,
+                contrast: 0.55,
+            },
+            x: 100.0,
+            y: 50.0,
+            rot: 1,
+        };
+        let json = serde_json::to_string(&fp_2004).unwrap();
+        let back: FreePart = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, fp_2004);
     }
 }

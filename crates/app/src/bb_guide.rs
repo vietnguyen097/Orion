@@ -25,6 +25,7 @@ pub fn node(h: Hole) -> Node {
         Hole::Scope { board, pin } => Node::De2(26 + board, pin),
         Hole::Supply { board, pin } => Node::De2(34 + board, pin),
         Hole::Gen { board, pin } => Node::De2(42 + board, pin),
+        Hole::Vom { board, pin } => Node::De2(66 + board, pin),
         Hole::ExtMain { .. } | Hole::ExtRail { .. } | Hole::Free { .. } => unreachable!(),
     }
 }
@@ -64,7 +65,7 @@ pub fn same(a: &Placed, b: &Placed) -> bool {
             && (d1 - d2).abs() < 1e-6 && on1 == on2,
         (SevenSeg { col: c1, .. }, SevenSeg { col: c2, .. }) => c1 == c2,
         (Pot { col: c1, row: r1, .. }, Pot { col: c2, row: r2, .. }) => c1 == c2 && r1 == r2,
-        (Lcd { col: c1, row: r1 }, Lcd { col: c2, row: r2 }) => c1 == c2 && r1 == r2,
+        (Lcd { col: c1, row: r1, size: s1, .. }, Lcd { col: c2, row: r2, size: s2, .. }) => c1 == c2 && r1 == r2 && s1 == s2,
         (Button { col: c1, .. }, Button { col: c2, .. }) => c1 == c2,
         _ => false,
     }
@@ -165,7 +166,12 @@ pub fn describe(p: &Placed, nm: &Namer) -> String {
             format!("Cắm LED 7 đoạn 5161BS ({kind}) bắt đầu ở cột {}.", col + 1)
         }
         Placed::Pot { col, .. } => format!("Cắm biến trở 3 chân ở cột {}.", col + 1),
-        Placed::Lcd { col, .. } => format!("Cắm module LCD 16×2 (16 chân liền nhau) bắt đầu ở cột {}.", col + 1),
+        Placed::Lcd { col, size, .. } => format!("Cắm module {} (16 chân liền nhau) bắt đầu ở cột {}.", size.label(), col + 1),
+        Placed::LcdI2c { col, addr, size, .. } => format!("Cắm module {} I2C (địa chỉ 0x{addr:02X}) bắt đầu ở cột {}.", size.label(), col + 1),
+        Placed::Bjt { col, pnp, .. } => {
+            let name = if *pnp { "BD140 (PNP)" } else { "BD139 (NPN)" };
+            format!("Cắm transistor {name} (chân E-C-B) bắt đầu ở cột {}.", col + 1)
+        }
         Placed::Button { col, .. } => format!("Cắm nút bấm vắt qua rãnh giữa ở cột {}.", col + 1),
         Placed::Probe { .. } => "Gắn đầu đo.".into(),
     }
@@ -184,7 +190,7 @@ fn alts(h: Hole) -> Vec<Hole> {
     match h {
         Hole::Main { col, row } => (if row < 5 { 0..5u8 } else { 5..10u8 }).map(|r| Hole::Main { col, row: r }).collect(),
         Hole::Rail { rail, .. } => (0..50u8).map(|idx| Hole::Rail { rail, idx }).collect(),
-        Hole::De2 { .. } | Hole::Arduino { .. } | Hole::L298n { .. } | Hole::Motor { .. } | Hole::Servo { .. } | Hole::Hcsr04 { .. } | Hole::Scope { .. } | Hole::Supply { .. } | Hole::Gen { .. } | Hole::Free { .. } => vec![h],
+        Hole::De2 { .. } | Hole::Arduino { .. } | Hole::L298n { .. } | Hole::Motor { .. } | Hole::Servo { .. } | Hole::Hcsr04 { .. } | Hole::Scope { .. } | Hole::Supply { .. } | Hole::Gen { .. } | Hole::Vom { .. } | Hole::Free { .. } => vec![h],
         Hole::ExtMain { board, col, row } => (if row < 5 { 0..5u8 } else { 5..10u8 }).map(|r| Hole::ExtMain { board, col, row: r }).collect(),
         Hole::ExtRail { board, rail, .. } => (0..50u8).map(|idx| Hole::ExtRail { board, rail, idx }).collect(),
     }

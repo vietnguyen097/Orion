@@ -194,9 +194,9 @@ fn paint_uno(ui: &egui::Ui, p: &Painter, rect: Rect, on: bool, led_l: bool, tx_f
         p.text(pt(px + 188.0, py + 62.0), Align2::CENTER_CENTER, "ARDUINO", FontId::proportional(13.0 * k), Color32::WHITE);
         p.rect_stroke(rc(px + 226.0, py + 46.0, 44.0, 22.0), 10.0 * k, Stroke::new(1.5_f32 * k, Color32::WHITE), StrokeKind::Inside);
         p.text(pt(px + 248.0, py + 57.0), Align2::CENTER_CENTER, "UNO", FontId::proportional(12.0 * k), Color32::WHITE);
-        p.text(pt(px + 228.0, py + 34.0), Align2::CENTER_CENTER, "DIGITAL (PWM~)", FontId::proportional(8.0 * k), Color32::from_gray(235));
-        p.text(pt(px + 165.0, py + ph - 31.0), Align2::CENTER_CENTER, "POWER", FontId::proportional(8.0 * k), Color32::from_gray(235));
-        p.text(pt(px + 249.0, py + ph - 31.0), Align2::CENTER_CENTER, "ANALOG IN", FontId::proportional(8.0 * k), Color32::from_gray(235));
+        p.text(pt(px + 228.0, py + 40.5), Align2::CENTER_CENTER, "DIGITAL (PWM~)", FontId::proportional(7.2 * k), Color32::from_gray(235));
+        p.text(pt(px + 165.0, py + ph - 45.5), Align2::CENTER_CENTER, "POWER", FontId::proportional(7.2 * k), Color32::from_gray(235));
+        p.text(pt(px + 249.0, py + ph - 45.5), Align2::CENTER_CENTER, "ANALOG IN", FontId::proportional(7.2 * k), Color32::from_gray(235));
     }
 
     paint_leds(p, pt, rc, k, px + 114.0, py + 46.0, px + 286.0, py + 62.0, on, led_l, tx_flash, rx_flash);
@@ -219,7 +219,7 @@ fn paint_uno(ui: &egui::Ui, p: &Painter, rect: Rect, on: bool, led_l: bool, tx_f
             let c = rect.min + lp.to_vec2() * k;
             p.rect_filled(Rect::from_center_size(c, Vec2::splat(7.5 * k)), 1.0, Color32::from_rgb(0x14, 0x16, 0x19));
             if k >= 0.45 {
-                p.text(c + Vec2::new(0.0, if top { 10.0 * k } else { -10.0 * k }), Align2::CENTER_CENTER, lbl, FontId::proportional(6.5 * k), Color32::from_gray(235));
+                paint_pin_label_vert(p, c, top, 9.0 * k, lbl, FontId::proportional(6.0 * k), Color32::from_gray(235));
             }
         }
     }
@@ -321,10 +321,10 @@ fn paint_mega(ui: &egui::Ui, p: &Painter, rect: Rect, on: bool, led_l: bool, tx_
 
     if k >= 0.35 {
         p.text(pt(px + 257.0, py + 176.0), Align2::CENTER_CENTER, "MEGA 2560", FontId::proportional(13.0 * k), Color32::WHITE);
-        p.text(pt(px + 188.0, py + 40.0), Align2::CENTER_CENTER, "PWM", FontId::proportional(8.0 * k), Color32::from_gray(235));
-        p.text(pt(px + 365.0, py + 46.0), Align2::CENTER_CENTER, "COMMUNICATION", FontId::proportional(8.0 * k), Color32::from_gray(235));
-        p.text(pt(px + 168.0, py + ph - 34.0), Align2::CENTER_CENTER, "POWER", FontId::proportional(8.0 * k), Color32::from_gray(235));
-        p.text(pt(px + 340.0, py + ph - 34.0), Align2::CENTER_CENTER, "ANALOG IN", FontId::proportional(8.0 * k), Color32::from_gray(235));
+        p.text(pt(px + 188.0, py + 44.0), Align2::CENTER_CENTER, "PWM", FontId::proportional(7.5 * k), Color32::from_gray(235));
+        p.text(pt(px + 365.0, py + 44.0), Align2::CENTER_CENTER, "COMMUNICATION", FontId::proportional(7.5 * k), Color32::from_gray(235));
+        p.text(pt(px + 168.0, py + ph - 46.0), Align2::CENTER_CENTER, "POWER", FontId::proportional(7.5 * k), Color32::from_gray(235));
+        p.text(pt(px + 340.0, py + ph - 46.0), Align2::CENTER_CENTER, "ANALOG IN", FontId::proportional(7.5 * k), Color32::from_gray(235));
     }
 
     paint_leds(p, pt, rc, k, px + 148.0, py + 62.0, px + 392.0, py + 72.0, on, led_l, tx_flash, rx_flash);
@@ -348,19 +348,26 @@ fn paint_mega(ui: &egui::Ui, p: &Painter, rect: Rect, on: bool, led_l: bool, tx_
                     70 => "5V".into(), 71 => "3V3".into(), 72..=75 => "GND".into(),
                     76 => "Vin".into(), 77 => "RST".into(), 79 => "IO".into(), _ => "REF".into(),
                 };
-                let offset = if (22..=53).contains(&pin) || pin == 75 {
+                if (22..=53).contains(&pin) || pin == 75 {
                     let is_even = pin % 2 == 0;
-                    Vec2::new(if is_even { -11.0 * k } else { 11.0 * k }, 0.0)
-                } else if pin <= 21 || pin == 72 || pin == 80 {
-                    Vec2::new(0.0, 10.0 * k)
+                    let offset = Vec2::new(if is_even { -11.0 * k } else { 11.0 * k }, 0.0);
+                    p.text(c + offset, Align2::CENTER_CENTER, lbl, FontId::proportional(5.8 * k), Color32::from_gray(235));
                 } else {
-                    Vec2::new(0.0, -10.0 * k)
-                };
-                p.text(c + offset, Align2::CENTER_CENTER, lbl, FontId::proportional(5.8 * k), Color32::from_gray(235));
+                    let is_top = pin <= 21 || pin == 72 || pin == 80;
+                    paint_pin_label_vert(p, c, is_top, 9.0 * k, &lbl, FontId::proportional(5.8 * k), Color32::from_gray(235));
+                }
             }
         }
     }
     (rst_resp.clicked(), rst_resp.hovered())
+}
+
+fn paint_pin_label_vert(p: &Painter, pin_center: Pos2, top_header: bool, gap: f32, text: &str, font: FontId, color: Color32) {
+    let galley = p.fonts(|f| f.layout_no_wrap(text.to_owned(), font, color));
+    let sz = galley.size();
+    let x = pin_center.x - sz.y * 0.5;
+    let y = if top_header { pin_center.y + gap + sz.x } else { pin_center.y - gap };
+    p.add(egui::epaint::TextShape::new(Pos2::new(x, y), galley, color).with_angle(-std::f32::consts::FRAC_PI_2));
 }
 
 fn paint_leds(

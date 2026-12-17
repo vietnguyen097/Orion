@@ -208,7 +208,13 @@ fn tokenize(s: &str) -> Vec<Tok> {
             let st = i;
             i += 1;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
-            out.push(Tok::Id(s[st..i].to_string()));
+            let ident = &s[st..i];
+            if ident.len() >= 2 && ident.len() <= 9 && ident.starts_with('B') && ident.as_bytes()[1..].iter().all(|&c| c == b'0' || c == b'1') {
+                let v = u64::from_str_radix(&ident[1..], 2).unwrap_or(0) as f64;
+                out.push(Tok::Num(v));
+            } else {
+                out.push(Tok::Id(ident.to_string()));
+            }
             continue;
         }
         let two = if i + 1 < b.len() { &s[i..i + 2] } else { "" };
@@ -238,6 +244,7 @@ enum Expr {
     Num(f64),
     Str(String),
     Var(String),
+    Index(String, Box<Expr>),
     Unary(&'static str, Box<Expr>),
     Binary(&'static str, Box<Expr>, Box<Expr>),
     Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
@@ -247,6 +254,8 @@ enum Expr {
 #[derive(Debug, Clone)]
 enum Op {
     Assign(String, Expr),
+    AssignArr(String, Vec<Expr>),
+    AssignIndex(String, Expr, Expr),
     Call(String, Vec<Expr>),
     Jump(usize),
     JumpIfFalse(Expr, usize),
@@ -274,7 +283,7 @@ impl P {
     fn is_type(&self) -> bool {
         matches!(self.peek(), Some(Tok::Id(x)) if matches!(x.as_str(),
             "void"|"int"|"long"|"short"|"byte"|"word"|"char"|"bool"|"boolean"|"float"|"double"
-            |"unsigned"|"signed"|"const"|"static"|"volatile"|"inline"|"virtual"|"extern"
+            |"unsigned"|"signed"|"const"|"static"|"volatile"|"inline"|"virtual"|"extern"|"PROGMEM"
             |"uint8_t"|"int8_t"|"uint16_t"|"int16_t"|"uint32_t"|"int32_t"|"size_t"|"String"
         ))
     }
@@ -343,7 +352,11 @@ impl P {
                         name.push_str(&sub);
                     }
                 }
-                if self.eat_sym("(") {
+                if self.eat_sym("[") {
+                    let idx = self.expr()?;
+                    if !self.eat_sym("]") { return Err(format!("thiếu ']' sau {name}[...]")); }
+                    Ok(Expr::Index(name, Box::new(idx)))
+                } else if self.eat_sym("(") {
                     let mut args = vec![];
                     if !self.eat_sym(")") {
                         loop {
@@ -453,6 +466,50 @@ impl P {
             if let Some(Tok::Id(sub)) = self.next() {
                 name.push('.');
                 name.push_str(&sub);
+            }
+        }
+        if self.eat_sym("[") {
+            if ty.is_some() {
+                while self.peek().is_some() && !self.eat_sym("]") {
+                    self.next();
+                }
+                let _ = self.eat_id("PROGMEM");
+                if self.eat_sym("=") && self.eat_sym("{") {
+                    let mut elems = Vec::new();
+                    while self.peek().is_some() && !self.eat_sym("}") {
+                        elems.push(self.expr()?);
+                        let _ = self.eat_sym(",");
+                    }
+                    ops.push(Op::AssignArr(name, elems));
+                } else {
+                    ops.push(Op::AssignArr(name, Vec::new()));
+                }
+                return Ok(());
+            } else {
+                let idx = self.expr()?;
+                if !self.eat_sym("]") {
+                    return Err(format!("thiếu ']' sau {name}[...]"));
+                }
+                if self.eat_sym("++") {
+                    ops.push(Op::AssignIndex(name.clone(), idx.clone(), Expr::Binary("+", Box::new(Expr::Index(name, Box::new(idx))), Box::new(Expr::Num(1.0)))));
+                    return Ok(());
+                }
+                if self.eat_sym("--") {
+                    ops.push(Op::AssignIndex(name.clone(), idx.clone(), Expr::Binary("-", Box::new(Expr::Index(name, Box::new(idx))), Box::new(Expr::Num(1.0)))));
+                    return Ok(());
+                }
+                for (sym, op) in [("+=", "+"), ("-=", "-"), ("*=", "*"), ("/=", "/")] {
+                    if self.eat_sym(sym) {
+                        let rhs = self.expr()?;
+                        ops.push(Op::AssignIndex(name.clone(), idx.clone(), Expr::Binary(op, Box::new(Expr::Index(name, Box::new(idx))), Box::new(rhs))));
+                        return Ok(());
+                    }
+                }
+                if self.eat_sym("=") {
+                    let rhs = self.expr()?;
+                    ops.push(Op::AssignIndex(name, idx, rhs));
+                }
+                return Ok(());
             }
         }
         if self.eat_sym("(") {
@@ -627,6 +684,40 @@ fn parse_param_names(p: &mut P) -> Vec<String> {
     params
 }
 
+fn eval_const_expr(e: &Expr, vars: &HashMap<String, f64>) -> f64 {
+    match e {
+        Expr::Num(v) => *v,
+        Expr::Var(n) => vars.get(n).copied().unwrap_or(0.0),
+        Expr::Unary(op, x) => {
+            let v = eval_const_expr(x, vars);
+            match *op { "!" => (v == 0.0) as i32 as f64, "~" => (!(v as i64)) as f64, "-" => -v, _ => v }
+        }
+        Expr::Binary(op, a, b) => {
+            let x = eval_const_expr(a, vars);
+            let y = eval_const_expr(b, vars);
+            match *op {
+                "+" => x + y, "-" => x - y, "*" => x * y,
+                "/" => if y == 0.0 { 0.0 } else { x / y },
+                "%" => if y as i64 == 0 { 0.0 } else { ((x as i64) % (y as i64)) as f64 },
+                "<<" => ((x as i64) << (y as u32 & 31)) as f64,
+                ">>" => ((x as i64) >> (y as u32 & 31)) as f64,
+                "&" => ((x as i64) & (y as i64)) as f64,
+                "|" => ((x as i64) | (y as i64)) as f64,
+                "^" => ((x as i64) ^ (y as i64)) as f64,
+                "==" => ((x - y).abs() < 1e-9) as i32 as f64,
+                "!=" => ((x - y).abs() >= 1e-9) as i32 as f64,
+                "<" => (x < y) as i32 as f64, "<=" => (x <= y) as i32 as f64,
+                ">" => (x > y) as i32 as f64, ">=" => (x >= y) as i32 as f64,
+                "&&" => (x != 0.0 && y != 0.0) as i32 as f64,
+                "||" => (x != 0.0 || y != 0.0) as i32 as f64,
+                _ => 0.0,
+            }
+        }
+        Expr::Ternary(c, t, f) => if eval_const_expr(c, vars) != 0.0 { eval_const_expr(t, vars) } else { eval_const_expr(f, vars) },
+        _ => 0.0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_unit(
     src: &str,
@@ -634,11 +725,14 @@ fn compile_unit(
     included_libs: &mut HashSet<String>,
     vars: &mut HashMap<String, f64>,
     str_vars: &mut HashMap<String, String>,
+    arr_vars: &mut HashMap<String, Vec<f64>>,
     char_vars: &mut HashSet<String>,
     class_vars: &mut HashMap<String, String>,
     known_classes: &mut HashSet<String>,
     soft_uarts: &mut Vec<SoftUartPort>,
     servos: &mut Vec<ServoState>,
+    lcd_i2cs: &mut Vec<LcdI2cDev>,
+    lcd_pars: &mut Vec<LcdParDev>,
     funcs: &mut HashMap<String, UserFunc>,
     setup_ops: &mut Vec<Op>,
     loop_ops: &mut Vec<Op>,
@@ -652,13 +746,13 @@ fn compile_unit(
                     let lower = f.path.to_ascii_lowercase();
                     lower.ends_with(".h") || lower.ends_with(".hpp")
                 }) {
-                    compile_unit(&f.content, libs, included_libs, vars, str_vars, char_vars, class_vars, known_classes, soft_uarts, servos, funcs, setup_ops, loop_ops)?;
+                    compile_unit(&f.content, libs, included_libs, vars, str_vars, arr_vars, char_vars, class_vars, known_classes, soft_uarts, servos, lcd_i2cs, lcd_pars, funcs, setup_ops, loop_ops)?;
                 }
                 for f in lib.files.iter().filter(|f| {
                     let lower = f.path.to_ascii_lowercase();
                     lower.ends_with(".c") || lower.ends_with(".cpp")
                 }) {
-                    compile_unit(&f.content, libs, included_libs, vars, str_vars, char_vars, class_vars, known_classes, soft_uarts, servos, funcs, setup_ops, loop_ops)?;
+                    compile_unit(&f.content, libs, included_libs, vars, str_vars, arr_vars, char_vars, class_vars, known_classes, soft_uarts, servos, lcd_i2cs, lcd_pars, funcs, setup_ops, loop_ops)?;
                 }
             }
         }
@@ -786,6 +880,74 @@ fn compile_unit(
                         max_us: 2400.0,
                         us: 1500.0,
                     });
+                } else if name == "LiquidCrystal_I2C" {
+                    let mut ctor_args = Vec::new();
+                    if p.eat_sym("(") {
+                        if !p.eat_sym(")") {
+                            loop {
+                                if let Ok(e) = p.expr() {
+                                    let v = match e {
+                                        Expr::Num(n) => n as i64,
+                                        Expr::Var(ref id) => vars.get(id).copied().unwrap_or(0.0) as i64,
+                                        _ => 0,
+                                    };
+                                    ctor_args.push(v);
+                                }
+                                if !p.eat_sym(",") { break; }
+                            }
+                            let _ = p.eat_sym(")");
+                        }
+                    }
+                    let addr = ctor_args.first().copied().unwrap_or(0x27).clamp(0, 127) as u8;
+                    let cols = ctor_args.get(1).copied().unwrap_or(16).clamp(1, 40) as u8;
+                    let rows = ctor_args.get(2).copied().unwrap_or(2).clamp(1, 4) as u8;
+                    lcd_i2cs.push(LcdI2cDev {
+                        name: var_name.clone(),
+                        addr,
+                        cols,
+                        rows,
+                        backlight: true,
+                        disp_on: true,
+                        cursor_on: false,
+                        blink: false,
+                        cursor_addr: 0,
+                    });
+                } else if name == "LiquidCrystal" {
+                    let mut ctor_args = Vec::new();
+                    if p.eat_sym("(") {
+                        if !p.eat_sym(")") {
+                            loop {
+                                if let Ok(e) = p.expr() {
+                                    let v = match e {
+                                        Expr::Num(n) => n as usize,
+                                        Expr::Var(ref id) => vars.get(id).copied().unwrap_or(0.0) as usize,
+                                        _ => 0,
+                                    };
+                                    ctor_args.push(v);
+                                }
+                                if !p.eat_sym(",") { break; }
+                            }
+                            let _ = p.eat_sym(")");
+                        }
+                    }
+                    // LiquidCrystal(rs, en, d4, d5, d6, d7) hoặc (rs, rw, en, d4, d5, d6, d7)
+                    let (rs, rw, en, d4, d5, d6, d7) = match ctor_args.as_slice() {
+                        [rs, en, d4, d5, d6, d7] => (*rs, None, *en, *d4, *d5, *d6, *d7),
+                        [rs, rw, en, d4, d5, d6, d7] => (*rs, Some(*rw), *en, *d4, *d5, *d6, *d7),
+                        _ => (12, None, 11, 5, 4, 3, 2),
+                    };
+                    lcd_pars.push(LcdParDev {
+                        name: var_name.clone(),
+                        rs,
+                        rw,
+                        en,
+                        d: [d4, d5, d6, d7],
+                        rows: 2,
+                        disp_on: true,
+                        cursor_on: false,
+                        blink: false,
+                        cursor_addr: 0,
+                    });
                 }
                 class_vars.insert(var_name, name);
             }
@@ -793,7 +955,26 @@ fn compile_unit(
                 p.next();
             }
         } else {
-            if global_ty.as_deref() == Some("String") {
+            if p.eat_sym("[") {
+                while p.peek().is_some() && !p.eat_sym("]") {
+                    p.next();
+                }
+                let _ = p.eat_id("PROGMEM");
+                if p.eat_sym("=") && p.eat_sym("{") {
+                    let mut vals = Vec::new();
+                    while p.peek().is_some() && !p.eat_sym("}") {
+                        if let Ok(e) = p.expr() {
+                            vals.push(eval_const_expr(&e, vars));
+                        } else {
+                            p.next();
+                        }
+                        let _ = p.eat_sym(",");
+                    }
+                    arr_vars.insert(name, vals);
+                } else {
+                    arr_vars.insert(name, Vec::new());
+                }
+            } else if global_ty.as_deref() == Some("String") {
                 let mut init_s = String::new();
                 if p.eat_sym("=") {
                     if let Ok(Expr::Str(s)) = p.expr() {
@@ -829,9 +1010,37 @@ pub struct ServoState {
 }
 
 #[derive(Debug, Clone)]
+pub struct LcdI2cDev {
+    pub name: String,
+    pub addr: u8,
+    pub cols: u8,
+    pub rows: u8,
+    pub backlight: bool,
+    pub disp_on: bool,
+    pub cursor_on: bool,
+    pub blink: bool,
+    pub cursor_addr: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct LcdParDev {
+    pub name: String,
+    pub rs: usize,
+    pub rw: Option<usize>,
+    pub en: usize,
+    pub d: [usize; 4],
+    pub rows: u8,
+    pub disp_on: bool,
+    pub cursor_on: bool,
+    pub blink: bool,
+    pub cursor_addr: u8,
+}
+
+#[derive(Debug, Clone)]
 pub struct UnoSim {
     vars: HashMap<String, f64>,
     str_vars: HashMap<String, String>,
+    arr_vars: HashMap<String, Vec<f64>>,
     char_vars: HashSet<String>,
     class_vars: HashMap<String, String>,
     funcs: HashMap<String, UserFunc>,
@@ -853,6 +1062,15 @@ pub struct UnoSim {
     pub uart: [UartPort; 4],
     pub soft_uarts: Vec<SoftUartPort>,
     pub servos: Vec<ServoState>,
+    pub lcd_i2cs: Vec<LcdI2cDev>,
+    pub lcd_pars: Vec<LcdParDev>,
+    /// Hàng đợi chuyển trạng thái (sda_high, scl_high) phát ra trên bus I2C phần cứng.
+    pub i2c_tx_queue: Vec<(bool, bool)>,
+    /// Hàng đợi cập nhật mức chân theo từng bước (dùng cho LiquidCrystal, shiftOut...).
+    pub pin_tx_queue: Vec<Vec<(usize, Logic)>>,
+    pub wire_began: bool,
+    pub wire_tx_addr: Option<u8>,
+    pub wire_tx_buf: Vec<u8>,
     /// Độ rộng xung servo (µs, 544..=2400) trên từng chân nếu đang attach Servo.
     pub pin_servo_us: [Option<f64>; 70],
     /// Độ rộng xung phản hồi (µs) cho `pulseIn(pin, HIGH)` (ví dụ từ HC-SR04).
@@ -880,6 +1098,7 @@ impl UnoSim {
         for (k, v) in [
             ("HIGH", 1.0), ("LOW", 0.0), ("INPUT", 0.0), ("OUTPUT", 1.0), ("INPUT_PULLUP", 2.0),
             ("LED_BUILTIN", 13.0), ("true", 1.0), ("false", 0.0),
+            ("MSBFIRST", 1.0), ("LSBFIRST", 0.0), ("DEC", 10.0), ("HEX", 16.0), ("BIN", 2.0), ("OCT", 8.0),
         ] {
             vars.insert(k.to_string(), v);
         }
@@ -890,6 +1109,7 @@ impl UnoSim {
 
         let mut included_libs = HashSet::new();
         let mut str_vars = HashMap::new();
+        let mut arr_vars = HashMap::new();
         let mut char_vars = HashSet::new();
         let mut class_vars = HashMap::new();
         let mut known_classes: HashSet<String> = libs
@@ -898,8 +1118,12 @@ impl UnoSim {
             .collect();
         known_classes.insert("SoftwareSerial".to_string());
         known_classes.insert("Servo".to_string());
+        known_classes.insert("LiquidCrystal_I2C".to_string());
+        known_classes.insert("LiquidCrystal".to_string());
         let mut soft_uarts = Vec::new();
         let mut servos = Vec::new();
+        let mut lcd_i2cs = Vec::new();
+        let mut lcd_pars = Vec::new();
         let mut funcs = HashMap::new();
         let mut setup_ops = vec![];
         let mut loop_ops = vec![];
@@ -909,19 +1133,24 @@ impl UnoSim {
             &mut included_libs,
             &mut vars,
             &mut str_vars,
+            &mut arr_vars,
             &mut char_vars,
             &mut class_vars,
             &mut known_classes,
             &mut soft_uarts,
             &mut servos,
+            &mut lcd_i2cs,
+            &mut lcd_pars,
             &mut funcs,
             &mut setup_ops,
             &mut loop_ops,
         )?;
         vars.insert("Serial".to_string(), 1.0);
+        vars.insert("Wire".to_string(), 1.0);
         let mut sim = UnoSim {
             vars,
             str_vars,
+            arr_vars,
             char_vars,
             class_vars,
             funcs,
@@ -939,6 +1168,13 @@ impl UnoSim {
             uart: std::array::from_fn(|_| UartPort::default()),
             soft_uarts,
             servos,
+            lcd_i2cs,
+            lcd_pars,
+            i2c_tx_queue: Vec::new(),
+            pin_tx_queue: Vec::new(),
+            wire_began: false,
+            wire_tx_addr: None,
+            wire_tx_buf: Vec::new(),
             pin_servo_us: [None; 70],
             pin_pulse_in_us: [None; 70],
             pin_trig_seen: [false; 70],
@@ -980,6 +1216,22 @@ impl UnoSim {
             budget -= 1;
             match &ops[pc] {
                 Op::Assign(n, e) => { self.assign_var(n, e); pc += 1; }
+                Op::AssignArr(n, elems) => {
+                    let vals = elems.iter().map(|e| self.eval(e)).collect();
+                    self.arr_vars.insert(n.clone(), vals);
+                    pc += 1;
+                }
+                Op::AssignIndex(n, idx_e, rhs_e) => {
+                    let idx = self.eval(idx_e) as isize;
+                    let val = self.eval(rhs_e);
+                    if idx >= 0 {
+                        let v = self.arr_vars.entry(n.clone()).or_default();
+                        let ui = idx as usize;
+                        if ui >= v.len() { v.resize(ui + 1, 0.0); }
+                        v[ui] = val;
+                    }
+                    pc += 1;
+                }
                 Op::Call(n, a) => { self.call(n, a); pc += 1; }
                 Op::Jump(t) => pc = *t,
                 Op::JumpIfFalse(e, t) => pc = if self.eval(e) == 0.0 { *t } else { pc + 1 },
@@ -1016,6 +1268,22 @@ impl UnoSim {
             if self.pc >= ops.len() { self.pc = 0; }
             match &ops[self.pc] {
                 Op::Assign(n, e) => { self.assign_var(n, e); self.pc += 1; }
+                Op::AssignArr(n, elems) => {
+                    let vals = elems.iter().map(|e| self.eval(e)).collect();
+                    self.arr_vars.insert(n.clone(), vals);
+                    self.pc += 1;
+                }
+                Op::AssignIndex(n, idx_e, rhs_e) => {
+                    let idx = self.eval(idx_e) as isize;
+                    let val = self.eval(rhs_e);
+                    if idx >= 0 {
+                        let v = self.arr_vars.entry(n.clone()).or_default();
+                        let ui = idx as usize;
+                        if ui >= v.len() { v.resize(ui + 1, 0.0); }
+                        v[ui] = val;
+                    }
+                    self.pc += 1;
+                }
                 Op::Call(n, a) => { self.call(n, a); self.pc += 1; }
                 Op::Jump(t) => self.pc = *t,
                 Op::JumpIfFalse(e, t) => self.pc = if self.eval(e) == 0.0 { *t } else { self.pc + 1 },
@@ -1037,6 +1305,14 @@ impl UnoSim {
             Expr::Num(v) => *v,
             Expr::Str(_) => 0.0,
             Expr::Var(n) => self.vars.get(n).copied().unwrap_or(0.0),
+            Expr::Index(n, idx_e) => {
+                let idx = self.eval(idx_e) as isize;
+                if idx >= 0 {
+                    self.arr_vars.get(n).and_then(|v| v.get(idx as usize)).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                }
+            }
             Expr::Unary(op, x) => {
                 let v = self.eval(x);
                 match *op { "!" => (v == 0.0) as i32 as f64, "~" => (!(v as i64)) as f64, "-" => -v, _ => v }
@@ -1092,6 +1368,10 @@ impl UnoSim {
                     self.str_vars.entry(v.clone()).or_default();
                 }
                 0.0
+            }
+            "byte" | "uint8_t" => (args.first().map(|e| self.eval(e) as i64).unwrap_or(0) & 0xFF) as f64,
+            "char" | "int8_t" | "int" | "uint16_t" | "int16_t" | "long" | "uint32_t" | "int32_t" | "unsigned" | "word" | "float" | "double" => {
+                args.first().map(|e| self.eval(e)).unwrap_or(0.0)
             }
             "pinMode" => {
                 let p = args.first().map(|e| self.eval(e) as usize).unwrap_or(99);
@@ -1164,6 +1444,53 @@ impl UnoSim {
             }
             "millis" => self.time_ms,
             "micros" => self.time_ms * 1000.0,
+            "constrain" => {
+                let x = args.first().map(|e| self.eval(e)).unwrap_or(0.0);
+                let lo = args.get(1).map(|e| self.eval(e)).unwrap_or(0.0);
+                let hi = args.get(2).map(|e| self.eval(e)).unwrap_or(0.0);
+                x.clamp(lo.min(hi), lo.max(hi))
+            }
+            "abs" => args.first().map(|e| self.eval(e).abs()).unwrap_or(0.0),
+            "min" => {
+                let a = args.first().map(|e| self.eval(e)).unwrap_or(0.0);
+                let b = args.get(1).map(|e| self.eval(e)).unwrap_or(0.0);
+                a.min(b)
+            }
+            "max" => {
+                let a = args.first().map(|e| self.eval(e)).unwrap_or(0.0);
+                let b = args.get(1).map(|e| self.eval(e)).unwrap_or(0.0);
+                a.max(b)
+            }
+            "pow" => {
+                let a = args.first().map(|e| self.eval(e)).unwrap_or(0.0);
+                let b = args.get(1).map(|e| self.eval(e)).unwrap_or(0.0);
+                a.powf(b)
+            }
+            "sqrt" => args.first().map(|e| self.eval(e).max(0.0).sqrt()).unwrap_or(0.0),
+            "sq" => {
+                let x = args.first().map(|e| self.eval(e)).unwrap_or(0.0);
+                x * x
+            }
+            "shiftOut" => {
+                let dp = args.first().map(|e| self.eval(e) as usize).unwrap_or(99);
+                let cp = args.get(1).map(|e| self.eval(e) as usize).unwrap_or(99);
+                let msb = args.get(2).map(|e| self.eval(e) != 0.0).unwrap_or(true);
+                let val = args.get(3).map(|e| self.eval(e) as u8).unwrap_or(0);
+                if dp < 70 && cp < 70 {
+                    self.modes[dp] = 1;
+                    self.modes[cp] = 1;
+                    for i in 0..8 {
+                        let bit = if msb { (val >> (7 - i)) & 1 } else { (val >> i) & 1 };
+                        let lv = Logic::from_bool(bit != 0);
+                        self.pin_tx_queue.push(vec![(dp, lv), (cp, Logic::L0)]);
+                        self.pin_tx_queue.push(vec![(dp, lv), (cp, Logic::L1)]);
+                        self.pin_tx_queue.push(vec![(dp, lv), (cp, Logic::L0)]);
+                        self.pin_levels[dp] = lv;
+                        self.pin_levels[cp] = Logic::L0;
+                    }
+                }
+                0.0
+            }
             _ if name.starts_with("Serial") => {
                 let (port, method) = if let Some(m) = name.strip_prefix("Serial.") {
                     (0usize, m)
@@ -1182,6 +1509,10 @@ impl UnoSim {
                 let (tx_pin, rx_pin) = Self::uart_pins(port);
                 self.uart_call(tx_pin, rx_pin, None, Some(port), method, args)
             }
+            _ if name.starts_with("Wire.") => {
+                let method = name.strip_prefix("Wire.").unwrap_or("");
+                self.wire_call(method, args)
+            }
             _ => {
                 if let Some((obj, method)) = name.split_once('.') {
                     if let Some(si) = self.soft_uarts.iter().position(|s| s.name == obj) {
@@ -1190,6 +1521,12 @@ impl UnoSim {
                     }
                     if let Some(sv_i) = self.servos.iter().position(|s| s.name == obj) {
                         return self.servo_call(sv_i, method, args);
+                    }
+                    if let Some(li) = self.lcd_i2cs.iter().position(|s| s.name == obj) {
+                        return self.lcd_i2c_call(li, method, args);
+                    }
+                    if let Some(pi) = self.lcd_pars.iter().position(|s| s.name == obj) {
+                        return self.lcd_par_call(pi, method, args);
                     }
                     if let Some(s) = self.str_vars.get(obj).cloned() {
                         match method {
@@ -1361,6 +1698,438 @@ impl UnoSim {
             "attached" => if sv.pin.is_some() { 1.0 } else { 0.0 },
             _ => 0.0,
         }
+    }
+
+    pub fn i2c_pins(is_mega: bool) -> (usize, usize) {
+        if is_mega { (20, 21) } else { (18, 19) }
+    }
+
+    fn push_i2c_write(&mut self, addr: u8, bytes: &[u8]) {
+        // Đảm bảo bus về trạng thái nghỉ (SDA=1, SCL=1) rồi phát START
+        self.i2c_tx_queue.push((true, true));
+        self.i2c_tx_queue.push((false, true));
+        self.i2c_tx_queue.push((false, false));
+        let mut send_byte = |b: u8| {
+            for bit in (0..8).rev() {
+                let hi = ((b >> bit) & 1) != 0;
+                self.i2c_tx_queue.push((hi, false));
+                self.i2c_tx_queue.push((hi, true));
+                self.i2c_tx_queue.push((hi, false));
+            }
+            // Chu kỳ ACK: thả SDA (true) để slave kéo xuống nếu ACK
+            self.i2c_tx_queue.push((true, false));
+            self.i2c_tx_queue.push((true, true));
+            self.i2c_tx_queue.push((true, false));
+        };
+        send_byte((addr & 0x7F) << 1);
+        for &d in bytes {
+            send_byte(d);
+        }
+        // STOP: SDA lên cao khi SCL cao
+        self.i2c_tx_queue.push((false, false));
+        self.i2c_tx_queue.push((false, true));
+        self.i2c_tx_queue.push((true, true));
+    }
+
+    fn wire_call(&mut self, method: &str, args: &[Expr]) -> f64 {
+        match method {
+            "begin" => {
+                self.wire_began = true;
+                0.0
+            }
+            "beginTransmission" => {
+                self.wire_began = true;
+                let addr = args.first().map(|e| self.eval(e) as u8).unwrap_or(0);
+                self.wire_tx_addr = Some(addr & 0x7F);
+                self.wire_tx_buf.clear();
+                0.0
+            }
+            "write" => {
+                if let Some(e) = args.first() {
+                    if let Some(s) = self.eval_str(e) {
+                        self.wire_tx_buf.extend_from_slice(s.as_bytes());
+                        return s.len() as f64;
+                    }
+                    let b = self.eval(e) as u8;
+                    self.wire_tx_buf.push(b);
+                    return 1.0;
+                }
+                0.0
+            }
+            "endTransmission" => {
+                if let Some(addr) = self.wire_tx_addr.take() {
+                    let buf = std::mem::take(&mut self.wire_tx_buf);
+                    if self.wire_began {
+                        self.push_i2c_write(addr, &buf);
+                    }
+                }
+                0.0
+            }
+            _ => 0.0,
+        }
+    }
+
+    fn lcd_i2c_call(&mut self, idx: usize, method: &str, args: &[Expr]) -> f64 {
+        let Some(dev) = self.lcd_i2cs.get(idx).cloned() else {
+            return 0.0;
+        };
+        let addr = dev.addr;
+        let bl_bit = if dev.backlight { 0x08u8 } else { 0x00u8 };
+        let mut pkt = Vec::new();
+        let push_nibble = |pkt: &mut Vec<u8>, rs: bool, nib: u8, bl: u8| {
+            let base = ((nib & 0x0F) << 4) | bl | (if rs { 0x01 } else { 0x00 });
+            pkt.push(base | 0x04); // E = 1
+            pkt.push(base);        // E = 0 (falling edge)
+        };
+        let push_byte = |pkt: &mut Vec<u8>, rs: bool, byte: u8, bl: u8| {
+            push_nibble(pkt, rs, (byte >> 4) & 0x0F, bl);
+            push_nibble(pkt, rs, byte & 0x0F, bl);
+        };
+        let a0 = args.first().map(|e| self.eval(e));
+        let a1 = args.get(1).map(|e| self.eval(e));
+        match method {
+            "init" | "begin" => {
+                let rows = if method == "begin" {
+                    a1.map(|r| (r as i32).clamp(1, 4) as u8).unwrap_or(dev.rows)
+                } else {
+                    dev.rows
+                };
+                let cols = if method == "begin" {
+                    a0.map(|c| (c as i32).clamp(1, 40) as u8).unwrap_or(dev.cols)
+                } else {
+                    dev.cols
+                };
+                // Chuỗi khởi tạo 4-bit chuẩn HD44780 qua PCF8574
+                push_nibble(&mut pkt, false, 0x03, bl_bit);
+                push_nibble(&mut pkt, false, 0x03, bl_bit);
+                push_nibble(&mut pkt, false, 0x03, bl_bit);
+                push_nibble(&mut pkt, false, 0x02, bl_bit);
+                let two_line = if rows > 1 { 0x08 } else { 0x00 };
+                push_byte(&mut pkt, false, 0x20 | two_line, bl_bit);
+                push_byte(&mut pkt, false, 0x0C, bl_bit); // Display ON
+                push_byte(&mut pkt, false, 0x01, bl_bit); // Clear
+                push_byte(&mut pkt, false, 0x06, bl_bit); // Entry mode
+                if let Some(d) = self.lcd_i2cs.get_mut(idx) {
+                    d.cols = cols;
+                    d.rows = rows;
+                    d.disp_on = true;
+                    d.cursor_on = false;
+                    d.blink = false;
+                    d.cursor_addr = 0;
+                }
+            }
+            "backlight" => {
+                if let Some(d) = self.lcd_i2cs.get_mut(idx) {
+                    d.backlight = true;
+                }
+                pkt.push(0x08);
+            }
+            "noBacklight" => {
+                if let Some(d) = self.lcd_i2cs.get_mut(idx) {
+                    d.backlight = false;
+                }
+                pkt.push(0x00);
+            }
+            "setBacklight" => {
+                let on = a0.unwrap_or(1.0) != 0.0;
+                if let Some(d) = self.lcd_i2cs.get_mut(idx) {
+                    d.backlight = on;
+                }
+                pkt.push(if on { 0x08 } else { 0x00 });
+            }
+            "clear" => {
+                if let Some(d) = self.lcd_i2cs.get_mut(idx) {
+                    d.cursor_addr = 0;
+                }
+                push_byte(&mut pkt, false, 0x01, bl_bit);
+            }
+            "home" => {
+                if let Some(d) = self.lcd_i2cs.get_mut(idx) {
+                    d.cursor_addr = 0;
+                }
+                push_byte(&mut pkt, false, 0x02, bl_bit);
+            }
+            "setCursor" => {
+                let col = (a0.unwrap_or(0.0) as i32).clamp(0, 39) as u8;
+                let row = (a1.unwrap_or(0.0) as i32).clamp(0, 3) as u8;
+                let row_offsets = [0x00u8, 0x40, 0x14, 0x54];
+                let ddram = col.saturating_add(row_offsets[row as usize]);
+                if let Some(d) = self.lcd_i2cs.get_mut(idx) {
+                    d.cursor_addr = ddram;
+                }
+                push_byte(&mut pkt, false, 0x80 | ddram, bl_bit);
+            }
+            "createChar" => {
+                let slot = (a0.unwrap_or(0.0) as i32 & 0x07) as u8;
+                let mut rows_bm = [0u8; 8];
+                if let Some(Expr::Var(arr_name)) = args.get(1) {
+                    if let Some(vals) = self.arr_vars.get(arr_name) {
+                        for (i, v) in vals.iter().take(8).enumerate() {
+                            rows_bm[i] = (v.round() as i64 & 0x1F) as u8;
+                        }
+                    }
+                } else if let Some(arg1) = args.get(1) {
+                    if let Some(s) = self.eval_str(arg1) {
+                        for (i, &b) in s.as_bytes().iter().take(8).enumerate() {
+                            rows_bm[i] = b & 0x1F;
+                        }
+                    }
+                }
+                push_byte(&mut pkt, false, 0x40 | (slot << 3), bl_bit);
+                for &rb in &rows_bm {
+                    push_byte(&mut pkt, true, rb, bl_bit);
+                }
+                push_byte(&mut pkt, false, 0x80 | (dev.cursor_addr & 0x7F), bl_bit);
+            }
+            "display" | "noDisplay" | "cursor" | "noCursor" | "blink" | "noBlink" => {
+                if let Some(d) = self.lcd_i2cs.get_mut(idx) {
+                    match method {
+                        "display" => d.disp_on = true,
+                        "noDisplay" => d.disp_on = false,
+                        "cursor" => d.cursor_on = true,
+                        "noCursor" => d.cursor_on = false,
+                        "blink" => d.blink = true,
+                        "noBlink" => d.blink = false,
+                        _ => {}
+                    }
+                    let cmd = 0x08
+                        | if d.disp_on { 0x04 } else { 0 }
+                        | if d.cursor_on { 0x02 } else { 0 }
+                        | if d.blink { 0x01 } else { 0 };
+                    push_byte(&mut pkt, false, cmd, bl_bit);
+                }
+            }
+            "scrollDisplayLeft" => push_byte(&mut pkt, false, 0x18, bl_bit),
+            "scrollDisplayRight" => push_byte(&mut pkt, false, 0x1C, bl_bit),
+            "autoscroll" => push_byte(&mut pkt, false, 0x07, bl_bit),
+            "noAutoscroll" => push_byte(&mut pkt, false, 0x06, bl_bit),
+            "leftToRight" => push_byte(&mut pkt, false, 0x06, bl_bit),
+            "rightToLeft" => push_byte(&mut pkt, false, 0x04, bl_bit),
+            "command" => {
+                let cmd = a0.unwrap_or(0.0) as u8;
+                push_byte(&mut pkt, false, cmd, bl_bit);
+            }
+            "write" => {
+                if let Some(s) = args.first().and_then(|e| self.eval_str(e)) {
+                    for &b in s.as_bytes() {
+                        push_byte(&mut pkt, true, b, bl_bit);
+                    }
+                    if let Some(d) = self.lcd_i2cs.get_mut(idx) {
+                        d.cursor_addr = d.cursor_addr.wrapping_add(s.len() as u8) & 0x7F;
+                    }
+                } else {
+                    let b = a0.unwrap_or(0.0) as u8;
+                    push_byte(&mut pkt, true, b, bl_bit);
+                    if let Some(d) = self.lcd_i2cs.get_mut(idx) {
+                        d.cursor_addr = d.cursor_addr.wrapping_add(1) & 0x7F;
+                    }
+                }
+            }
+            "print" | "println" => {
+                let s = self.format_print_arg(args.first(), args.get(1));
+                for &b in s.as_bytes() {
+                    push_byte(&mut pkt, true, b, bl_bit);
+                }
+                if let Some(d) = self.lcd_i2cs.get_mut(idx) {
+                    d.cursor_addr = d.cursor_addr.wrapping_add(s.len() as u8) & 0x7F;
+                }
+            }
+            _ => {}
+        }
+        if !pkt.is_empty() {
+            self.push_i2c_write(addr, &pkt);
+        }
+        0.0
+    }
+
+    fn format_print_arg(&mut self, arg0: Option<&Expr>, arg1: Option<&Expr>) -> String {
+        let Some(e) = arg0 else { return String::new() };
+        if let Some(txt) = self.eval_str(e) {
+            return txt;
+        }
+        let v = self.eval(e);
+        if let Some(base_e) = arg1 {
+            let base = self.eval(base_e) as i32;
+            let iv = v.round() as i64;
+            match base {
+                16 => return format!("{iv:X}"),
+                2 => return format!("{iv:b}"),
+                8 => return format!("{iv:o}"),
+                _ => {}
+            }
+        }
+        if (v - v.round()).abs() < 1e-9 && v.abs() < 1e12 {
+            format!("{}", v.round() as i64)
+        } else {
+            format!("{v:.2}")
+        }
+    }
+
+    fn lcd_par_call(&mut self, idx: usize, method: &str, args: &[Expr]) -> f64 {
+        let Some(dev) = self.lcd_pars.get(idx).cloned() else {
+            return 0.0;
+        };
+        let mut updates: Vec<Vec<(usize, Logic)>> = Vec::new();
+        let mut set_pins = |rs_hi: bool, nib: u8| {
+            let mut step1 = Vec::with_capacity(7);
+            let mut step2 = Vec::with_capacity(7);
+            if dev.rs < 70 {
+                step1.push((dev.rs, Logic::from_bool(rs_hi)));
+                step2.push((dev.rs, Logic::from_bool(rs_hi)));
+            }
+            if let Some(rw) = dev.rw {
+                if rw < 70 {
+                    step1.push((rw, Logic::L0));
+                    step2.push((rw, Logic::L0));
+                }
+            }
+            for (bit, &dp) in dev.d.iter().enumerate() {
+                if dp < 70 {
+                    let lv = Logic::from_bool(((nib >> bit) & 1) != 0);
+                    step1.push((dp, lv));
+                    step2.push((dp, lv));
+                }
+            }
+            if dev.en < 70 {
+                step1.push((dev.en, Logic::L1));
+                step2.push((dev.en, Logic::L0));
+            }
+            updates.push(step1);
+            updates.push(step2);
+        };
+        let push_byte = |updates_fn: &mut dyn FnMut(bool, u8), rs: bool, b: u8| {
+            updates_fn(rs, (b >> 4) & 0x0F);
+            updates_fn(rs, b & 0x0F);
+        };
+        let a0 = args.first().map(|e| self.eval(e));
+        let a1 = args.get(1).map(|e| self.eval(e));
+        match method {
+            "begin" | "init" => {
+                let rows = a1.unwrap_or(2.0).clamp(1.0, 4.0) as u8;
+                for &p in [dev.rs, dev.en].iter().chain(dev.d.iter()).chain(dev.rw.iter()) {
+                    if p < 70 {
+                        self.modes[p] = 1;
+                    }
+                }
+                if let Some(d) = self.lcd_pars.get_mut(idx) {
+                    d.rows = rows;
+                    d.disp_on = true;
+                    d.cursor_on = false;
+                    d.blink = false;
+                    d.cursor_addr = 0;
+                }
+                set_pins(false, 0x03);
+                set_pins(false, 0x03);
+                set_pins(false, 0x03);
+                set_pins(false, 0x02);
+                let two_line = if rows > 1 { 0x08 } else { 0x00 };
+                push_byte(&mut set_pins, false, 0x20 | two_line);
+                push_byte(&mut set_pins, false, 0x0C);
+                push_byte(&mut set_pins, false, 0x01);
+                push_byte(&mut set_pins, false, 0x06);
+            }
+            "clear" => {
+                if let Some(d) = self.lcd_pars.get_mut(idx) {
+                    d.cursor_addr = 0;
+                }
+                push_byte(&mut set_pins, false, 0x01);
+            }
+            "home" => {
+                if let Some(d) = self.lcd_pars.get_mut(idx) {
+                    d.cursor_addr = 0;
+                }
+                push_byte(&mut set_pins, false, 0x02);
+            }
+            "setCursor" => {
+                let col = (a0.unwrap_or(0.0) as i32).clamp(0, 39) as u8;
+                let row = (a1.unwrap_or(0.0) as i32).clamp(0, 3) as u8;
+                let row_offsets = [0x00u8, 0x40, 0x14, 0x54];
+                let ddram = col.saturating_add(row_offsets[row as usize]);
+                if let Some(d) = self.lcd_pars.get_mut(idx) {
+                    d.cursor_addr = ddram;
+                }
+                push_byte(&mut set_pins, false, 0x80 | ddram);
+            }
+            "createChar" => {
+                let slot = (a0.unwrap_or(0.0) as i32 & 0x07) as u8;
+                let mut rows_bm = [0u8; 8];
+                if let Some(Expr::Var(arr_name)) = args.get(1) {
+                    if let Some(vals) = self.arr_vars.get(arr_name) {
+                        for (i, v) in vals.iter().take(8).enumerate() {
+                            rows_bm[i] = (v.round() as i64 & 0x1F) as u8;
+                        }
+                    }
+                } else if let Some(arg1) = args.get(1) {
+                    if let Some(s) = self.eval_str(arg1) {
+                        for (i, &b) in s.as_bytes().iter().take(8).enumerate() {
+                            rows_bm[i] = b & 0x1F;
+                        }
+                    }
+                }
+                push_byte(&mut set_pins, false, 0x40 | (slot << 3));
+                for &rb in &rows_bm {
+                    push_byte(&mut set_pins, true, rb);
+                }
+                push_byte(&mut set_pins, false, 0x80 | (dev.cursor_addr & 0x7F));
+            }
+            "display" | "noDisplay" | "cursor" | "noCursor" | "blink" | "noBlink" => {
+                if let Some(d) = self.lcd_pars.get_mut(idx) {
+                    match method {
+                        "display" => d.disp_on = true,
+                        "noDisplay" => d.disp_on = false,
+                        "cursor" => d.cursor_on = true,
+                        "noCursor" => d.cursor_on = false,
+                        "blink" => d.blink = true,
+                        "noBlink" => d.blink = false,
+                        _ => {}
+                    }
+                    let cmd = 0x08
+                        | if d.disp_on { 0x04 } else { 0 }
+                        | if d.cursor_on { 0x02 } else { 0 }
+                        | if d.blink { 0x01 } else { 0 };
+                    push_byte(&mut set_pins, false, cmd);
+                }
+            }
+            "scrollDisplayLeft" => push_byte(&mut set_pins, false, 0x18),
+            "scrollDisplayRight" => push_byte(&mut set_pins, false, 0x1C),
+            "command" => push_byte(&mut set_pins, false, a0.unwrap_or(0.0) as u8),
+            "write" => {
+                if let Some(s) = args.first().and_then(|e| self.eval_str(e)) {
+                    for &b in s.as_bytes() {
+                        push_byte(&mut set_pins, true, b);
+                    }
+                    if let Some(d) = self.lcd_pars.get_mut(idx) {
+                        d.cursor_addr = d.cursor_addr.wrapping_add(s.len() as u8) & 0x7F;
+                    }
+                } else {
+                    push_byte(&mut set_pins, true, a0.unwrap_or(0.0) as u8);
+                    if let Some(d) = self.lcd_pars.get_mut(idx) {
+                        d.cursor_addr = d.cursor_addr.wrapping_add(1) & 0x7F;
+                    }
+                }
+            }
+            "print" | "println" => {
+                let s = self.format_print_arg(args.first(), args.get(1));
+                for &b in s.as_bytes() {
+                    push_byte(&mut set_pins, true, b);
+                }
+                if let Some(d) = self.lcd_pars.get_mut(idx) {
+                    d.cursor_addr = d.cursor_addr.wrapping_add(s.len() as u8) & 0x7F;
+                }
+            }
+            _ => {}
+        }
+        if !updates.is_empty() {
+            if let Some(last) = updates.last() {
+                for &(p, lv) in last {
+                    if p < 70 {
+                        self.pin_levels[p] = lv;
+                    }
+                }
+            }
+            self.pin_tx_queue.extend(updates);
+        }
+        0.0
     }
 
     fn resolve_uart_target<'a>(&self, name: &'a str) -> Option<(Option<usize>, Option<usize>, &'a str)> {
@@ -1877,5 +2646,47 @@ mod tests {
         sim.step(1.0);
         assert!(sim.pin_trig_seen[7]);
         assert_eq!(sim.vars.get("dur").copied(), Some(1470.0));
+    }
+
+    #[test]
+    fn binary_literals_byte_arrays_and_create_char_work() {
+        let code = r#"
+            #include <LiquidCrystal.h>
+            #include <LiquidCrystal_I2C.h>
+            LiquidCrystal lcd(12, 11, 5, 4, 3, 2);
+            LiquidCrystal_I2C lcd2(0x27, 16, 2);
+            byte name0x0[] = {
+                B00000,
+                B00000,
+                B11011,
+                B11111,
+                B01110,
+                B00100,
+                B00000,
+                B00000
+            };
+            void setup() {
+                byte local_arr[2] = { B00101, name0x0[2] };
+                lcd.begin(16, 2);
+                lcd.createChar(0, name0x0);
+                lcd.write(byte(0));
+                lcd2.init();
+                lcd2.createChar(0, name0x0);
+                lcd2.write((byte)0);
+                pinMode(13, OUTPUT);
+                if (local_arr[0] == 5 && local_arr[1] == 0b11011) {
+                    digitalWrite(13, HIGH);
+                }
+            }
+            void loop() {}
+        "#;
+        let sim = UnoSim::new(code).unwrap();
+        assert!(sim.led_l(), "local_arr should evaluate B00101 == 5 and name0x0[2] == 27");
+        assert_eq!(
+            sim.arr_vars.get("name0x0").cloned(),
+            Some(vec![0.0, 0.0, 27.0, 31.0, 14.0, 4.0, 0.0, 0.0])
+        );
+        assert!(!sim.pin_tx_queue.is_empty());
+        assert!(!sim.i2c_tx_queue.is_empty());
     }
 }

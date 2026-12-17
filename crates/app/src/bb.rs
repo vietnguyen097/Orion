@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use orion_core::breadboard::*;
-use orion_core::circuit::{LedColor, Solution, WarnKind};
+use orion_core::circuit::{LcdColor, LcdSize, LedColor, Part, Solution, WarnKind};
 use orion_core::cosim::CoSim;
 use orion_core::de2::BoardKind;
 use orion_core::hdl_lab;
@@ -53,6 +53,11 @@ enum Tool {
     Pot,
     SevenSeg,
     Lcd,
+    LcdI2c,
+    Lcd2004,
+    Lcd2004I2c,
+    BjtNpn,
+    BjtPnp,
     Delete,
 }
 
@@ -181,6 +186,8 @@ impl GenBench {
 
 const SUPPLY_BENCH_SIZE: Vec2 = Vec2::new(260.0, 195.0);
 const GEN_BENCH_SIZE: Vec2 = Vec2::new(340.0, 210.0);
+const VOM_SHUNT_OHMS: f64 = 0.01;
+const VOM_INPUT_OHMS: f64 = 10_000_000.0;
 
 fn supply_pin_pos(pin: u8) -> Option<Pos2> {
     match pin {
@@ -365,6 +372,8 @@ struct SavedProject {
     servos: Vec<([f32; 2], f32)>,
     #[serde(default)]
     hcsr04s: Vec<([f32; 2], f32)>,
+    #[serde(default)]
+    voms: Vec<([f32; 2], bool, u8)>,
     scopes: Vec<SavedScope>,
     supplies_bench: Vec<SavedSupply>,
     gens_bench: Vec<SavedGen>,
@@ -404,6 +413,7 @@ impl Default for SavedProject {
             motors: vec![],
             servos: vec![],
             hcsr04s: vec![],
+            voms: vec![],
             scopes: vec![],
             supplies_bench: vec![],
             gens_bench: vec![],
@@ -541,18 +551,22 @@ pub struct Bb {
     motors: Vec<(Vec2, f32)>,
     servos: Vec<(Vec2, f32)>,
     hcsr04s: Vec<(Vec2, f32)>,
+    voms: Vec<(Vec2, bool, u8)>,
     drag_l298n: Option<usize>,
     drag_motor: Option<usize>,
     drag_servo: Option<usize>,
     drag_hcsr04: Option<usize>,
+    drag_vom: Option<usize>,
     sel_l298n: Option<usize>,
     sel_motor: Option<usize>,
     sel_servo: Option<usize>,
     sel_hcsr04: Option<usize>,
+    sel_vom: Option<usize>,
     palette_drag_l298n: bool,
     palette_drag_motor: bool,
     palette_drag_servo: bool,
     palette_drag_hcsr04: bool,
+    palette_drag_vom: bool,
     scopes: Vec<ScopeBench>,
     drag_scope: Option<usize>,
     sel_scope: Option<usize>,
@@ -562,6 +576,7 @@ pub struct Bb {
     sel_supply_bench: Option<usize>,
     palette_drag_supply: bool,
     supply_part_map: HashMap<u8, usize>,
+    vom_input_parts: Vec<usize>,
     gens_bench: Vec<GenBench>,
     drag_gen_bench: Option<usize>,
     sel_gen_bench: Option<usize>,
@@ -611,6 +626,7 @@ pub struct Bb {
     multi_selected_motors: Vec<usize>,
     multi_selected_servos: Vec<usize>,
     multi_selected_hcsr04s: Vec<usize>,
+    multi_selected_voms: Vec<usize>,
     multi_selected_scopes: Vec<usize>,
     multi_selected_supplies: Vec<usize>,
     multi_selected_gens: Vec<usize>,
@@ -663,6 +679,7 @@ pub struct Bb {
     cap_nonpol_f: f64,
     cap_pol_f: f64,
     led_color: LedColor,
+    lcd_color: LcdColor,
     diode_vf: f64,
     zener_vz: f64,
     wire_color: WireColor,
@@ -717,18 +734,22 @@ impl Bb {
             motors: vec![],
             servos: vec![],
             hcsr04s: vec![],
+            voms: vec![],
             drag_l298n: None,
             drag_motor: None,
             drag_servo: None,
             drag_hcsr04: None,
+            drag_vom: None,
             sel_l298n: None,
             sel_motor: None,
             sel_servo: None,
             sel_hcsr04: None,
+            sel_vom: None,
             palette_drag_l298n: false,
             palette_drag_motor: false,
             palette_drag_servo: false,
             palette_drag_hcsr04: false,
+            palette_drag_vom: false,
             scopes: vec![],
             drag_scope: None,
             sel_scope: None,
@@ -738,6 +759,7 @@ impl Bb {
             sel_supply_bench: None,
             palette_drag_supply: false,
             supply_part_map: HashMap::new(),
+            vom_input_parts: vec![],
             gens_bench: vec![],
             drag_gen_bench: None,
             sel_gen_bench: None,
@@ -787,6 +809,7 @@ impl Bb {
             multi_selected_motors: vec![],
             multi_selected_servos: vec![],
             multi_selected_hcsr04s: vec![],
+            multi_selected_voms: vec![],
             multi_selected_scopes: vec![],
             multi_selected_supplies: vec![],
             multi_selected_gens: vec![],
@@ -838,6 +861,7 @@ impl Bb {
             cap_nonpol_f: 100e-9,
             cap_pol_f: 100e-6,
             led_color: LedColor::Red,
+            lcd_color: LcdColor::Green,
             diode_vf: 0.7,
             zener_vz: 5.1,
             wire_color: WireColor::Blue,
@@ -883,6 +907,8 @@ impl Bb {
         self.motors.clear();
         self.servos.clear();
         self.hcsr04s.clear();
+        self.voms.clear();
+        self.vom_input_parts.clear();
         self.scopes.clear();
         self.supplies_bench.clear();
         self.gens_bench.clear();
@@ -1390,6 +1416,40 @@ impl Bb {
         self.status = format!("Đã xoá Servo #{} khỏi bàn.", si + 1);
     }
 
+    fn delete_vom(&mut self, vi: usize) {
+        if vi >= self.voms.len() { return; }
+        let snap = self.board.clone();
+        let shift = |h: &mut Hole| -> bool {
+            if let Hole::Vom { board, .. } = h {
+                let k = *board as usize;
+                if k == vi { return true; }
+                if k > vi { *board -= 1; }
+            }
+            false
+        };
+        let mut removed_any = false;
+        self.board.parts.retain_mut(|p| {
+            let kill = match p {
+                Placed::Wire { a, b, .. } | Placed::Resistor { a, b, .. } | Placed::Capacitor { a, b, .. } => shift(a) | shift(b),
+                Placed::Led { anode: a, cathode: b, .. }
+                | Placed::Diode { anode: a, cathode: b, .. }
+                | Placed::Supply { plus: a, minus: b, .. }
+                | Placed::Generator { out: a, gnd: b, .. } => shift(a) | shift(b),
+                Placed::Probe { hole: a, .. } => shift(a),
+                _ => false,
+            };
+            if kill { removed_any = true; }
+            !kill
+        });
+        if removed_any { self.remember(snap); }
+        self.voms.remove(vi);
+        self.sel_vom = None;
+        self.selected = None;
+        self.pending = None;
+        self.pending_bends.clear();
+        self.touch();
+    }
+
     fn delete_hcsr04(&mut self, hi: usize) {
         if hi >= self.hcsr04s.len() { return; }
         let snap = self.board.clone();
@@ -1418,6 +1478,7 @@ impl Bb {
         if removed_any { self.remember(snap); }
         self.hcsr04s.remove(hi);
         self.sel_hcsr04 = None;
+        self.sel_vom = None;
         self.selected = None;
         self.pending = None;
         self.pending_bends.clear();
@@ -1717,6 +1778,48 @@ impl Bb {
                         }
                     }
                     self.supply_part_map = sup_map;
+                    let mut vom_input_parts = Vec::new();
+                    let mut meter_channels = Vec::new();
+                    for vi in 0..self.voms.len() {
+                        let na = b.net_at(Hole::Vom { board: vi as u8, pin: 0 });
+                        let nc = b.net_at(Hole::Vom { board: vi as u8, pin: 1 });
+                        let nv = b.net_at(Hole::Vom { board: vi as u8, pin: 2 });
+                        if let (Some(a_net), Some(c_net)) = (na, nc) {
+                            if a_net != c_net {
+                                b.circuit.parts.push(orion_core::circuit::Part::Resistor {
+                                    a: a_net,
+                                    b: c_net,
+                                    ohms: VOM_SHUNT_OHMS,
+                                });
+                            }
+                            meter_channels.push(orion_core::sim::MeterChannel {
+                                id: (vi as u16) * 2 + 1,
+                                pos: a_net,
+                                neg: c_net,
+                                scale: 1.0 / VOM_SHUNT_OHMS,
+                                is_current: true,
+                            });
+                        }
+                        if let (Some(v_net), Some(c_net)) = (nv, nc) {
+                            if v_net != c_net {
+                                let pidx = b.circuit.parts.len();
+                                b.circuit.parts.push(orion_core::circuit::Part::Resistor {
+                                    a: v_net,
+                                    b: c_net,
+                                    ohms: VOM_INPUT_OHMS,
+                                });
+                                vom_input_parts.push(pidx);
+                            }
+                            meter_channels.push(orion_core::sim::MeterChannel {
+                                id: (vi as u16) * 2,
+                                pos: v_net,
+                                neg: c_net,
+                                scale: 1.0,
+                                is_current: false,
+                            });
+                        }
+                    }
+                    self.vom_input_parts = vom_input_parts;
                     let mut probes = b.probes.clone();
                     for (sb, nets) in &b.scope {
                         for pin in 0..4usize {
@@ -1724,11 +1827,17 @@ impl Bb {
                         }
                     }
                     let mut sim = Sim::new(b.circuit.clone(), probes);
+                    sim.set_meter_channels(meter_channels);
                     let run_now = !self.sandbox || self.sim_running;
                     if run_now {
                         sim.resolve();
-                        if !sim.probes.is_empty() {
-                            sim.warm_up(self.scope_ms / 1000.0 * 10.0, 800.0);
+                        if !sim.probes.is_empty() || sim.has_meter_channels() {
+                            let scope_win = if sim.probes.is_empty() { 0.0 } else { self.scope_ms / 1000.0 * 10.0 };
+                            let meter_win = sim.min_active_freq().map(|f| (2.5 / f.max(1e-3)).clamp(0.01, 0.25)).unwrap_or(0.0);
+                            let win = scope_win.max(meter_win);
+                            if win > 0.0 {
+                                sim.warm_up(win, 800.0);
+                            }
                         }
                         if self.sandbox {
                             self.run = self.board.parts.iter().any(|p| matches!(p, Placed::Generator { on: true, .. }));
@@ -1742,6 +1851,7 @@ impl Bb {
                     if run_now {
                         self.apply_l298n();
                         self.apply_hcsr04();
+                        self.apply_uno_pins();
                     }
                     self.err.clear();
                 }
@@ -1827,6 +1937,7 @@ impl Bb {
             motors: self.motors.iter().map(|(v, r)| ([v.x, v.y], *r)).collect(),
             servos: self.servos.iter().map(|(v, r)| ([v.x, v.y], *r)).collect(),
             hcsr04s: self.hcsr04s.iter().map(|(v, d)| ([v.x, v.y], *d)).collect(),
+            voms: self.voms.iter().map(|(v, p, m)| ([v.x, v.y], *p, *m)).collect(),
             scopes: self
                 .scopes
                 .iter()
@@ -1894,6 +2005,7 @@ impl Bb {
         self.co_err.clear();
         self.sol = Solution::default();
         self.supply_part_map.clear();
+        self.vom_input_parts.clear();
         self.run = false;
         self.sim_running = false;
         self.sim_started_at = None;
@@ -1957,6 +2069,7 @@ impl Bb {
         self.motors = proj.motors.into_iter().map(|(v, r)| (Vec2::new(v[0], v[1]), r)).collect();
         self.servos = proj.servos.into_iter().map(|(v, r)| (Vec2::new(v[0], v[1]), r)).collect();
         self.hcsr04s = proj.hcsr04s.into_iter().map(|(v, d)| (Vec2::new(v[0], v[1]), d)).collect();
+        self.voms = proj.voms.into_iter().map(|(v, p, m)| (Vec2::new(v[0], v[1]), p, m)).collect();
         self.scopes = proj
             .scopes
             .into_iter()
@@ -2074,6 +2187,8 @@ impl Bb {
                 self.motors.clear();
                 self.servos.clear();
                 self.hcsr04s.clear();
+        self.voms.clear();
+        self.vom_input_parts.clear();
                 self.scopes.clear();
                 self.supplies_bench.clear();
                 self.gens_bench.clear();
@@ -2198,14 +2313,25 @@ impl Bb {
                     Some("Terminal 2".into())
                 }
             }
-            Placed::Lcd { col, row } => {
+            Placed::Lcd { col, row, size, .. } => {
                 let names = [
                     "1: VSS (GND)", "2: VDD (5V)", "3: V0", "4: RS", "5: RW", "6: E",
                     "7: D0", "8: D1", "9: D2", "10: D3", "11: D4", "12: D5", "13: D6", "14: D7",
                     "15: A (LED+)", "16: K (LED-)",
                 ];
                 let ps = lcd_pins(*col, *row);
-                ps.iter().position(|&x| x == h).map(|idx| format!("LCD {}", names[idx]))
+                ps.iter().position(|&x| x == h).map(|idx| format!("{} {}", size.label(), names[idx]))
+            }
+            Placed::LcdI2c { col, row, size, .. } => {
+                let names = ["1: GND", "2: VCC (5V)", "3: SDA", "4: SCL"];
+                let ps = lcd_i2c_pins(*col, *row);
+                ps.iter().position(|&x| x == h).map(|idx| format!("{} I2C {}", size.label(), names[idx]))
+            }
+            Placed::Bjt { col, row, pnp } => {
+                let tag = if *pnp { "BD140 (PNP)" } else { "BD139 (NPN)" };
+                let names = ["1: E (Emitter)", "2: C (Collector)", "3: B (Base)"];
+                let ps = bjt_pins(*col, *row);
+                ps.iter().position(|&x| x == h).map(|idx| format!("{tag} {}", names[idx]))
             }
             Placed::Button { col, .. } => {
                 let names = ["Terminal 1A", "Terminal 1B", "Terminal 2A", "Terminal 2B"];
@@ -2379,7 +2505,106 @@ impl Bb {
                 }
             }
         }
-        if any_changed {
+        // Phát các xung song song (LiquidCrystal 4-bit / shiftOut) nếu có
+        let mut pin_batches: Vec<Vec<(usize, orion_core::logic::Logic)>> = Vec::new();
+        for ui in 0..8u8 {
+            let (kind, uno) = if ui == 0 {
+                (self.uno_kind, self.uno_sim.as_mut())
+            } else {
+                match self.extra_unos.get_mut(ui as usize - 1) {
+                    Some(ex) => (ex.kind, ex.sim.as_mut()),
+                    None => continue,
+                }
+            };
+            let Some(uno) = uno else { continue };
+            if uno.pin_tx_queue.is_empty() {
+                continue;
+            }
+            let mut pin_to_part: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            for &(aui, pin, pi) in &built.arduino {
+                if aui != ui { continue; }
+                let lp = if kind != crate::uno_view::ArduinoKind::Mega && (54..=61).contains(&pin) {
+                    (pin - 40) as usize
+                } else {
+                    pin as usize
+                };
+                pin_to_part.insert(lp, pi);
+            }
+            for step in std::mem::take(&mut uno.pin_tx_queue) {
+                let mut mapped = Vec::with_capacity(step.len());
+                for (lp, lv) in step {
+                    if let Some(&pi) = pin_to_part.get(&lp) {
+                        mapped.push((pi, lv));
+                    }
+                }
+                if !mapped.is_empty() {
+                    pin_batches.push(mapped);
+                }
+            }
+        }
+        if !pin_batches.is_empty() {
+            for step in pin_batches {
+                for (pi, lv) in step {
+                    let v = match lv {
+                        orion_core::logic::Logic::L1 => Some(5.0),
+                        orion_core::logic::Logic::L0 => Some(0.0),
+                        _ => None,
+                    };
+                    if let Some(orion_core::circuit::Part::Driver { volts, .. }) = sim.circuit.parts.get_mut(pi) {
+                        *volts = v;
+                    }
+                }
+                sim.resolve();
+            }
+            any_changed = true;
+        }
+        // Phát các xung I2C đã xếp hàng từ Wire / LiquidCrystal_I2C lên cặp chân SDA/SCL thật
+        let mut i2c_batches: Vec<(usize, usize, Vec<(bool, bool)>)> = Vec::new();
+        for ui in 0..8u8 {
+            let (kind, uno) = if ui == 0 {
+                (self.uno_kind, self.uno_sim.as_mut())
+            } else {
+                match self.extra_unos.get_mut(ui as usize - 1) {
+                    Some(ex) => (ex.kind, ex.sim.as_mut()),
+                    None => continue,
+                }
+            };
+            let Some(uno) = uno else { continue };
+            if uno.i2c_tx_queue.is_empty() {
+                continue;
+            }
+            let (sda_lp, scl_lp) = orion_core::uno_sim::UnoSim::i2c_pins(kind == crate::uno_view::ArduinoKind::Mega);
+            let mut sda_pi = None;
+            let mut scl_pi = None;
+            for &(aui, pin, pi) in &built.arduino {
+                if aui != ui { continue; }
+                let lp = if kind != crate::uno_view::ArduinoKind::Mega && (54..=61).contains(&pin) {
+                    (pin - 40) as usize
+                } else {
+                    pin as usize
+                };
+                if lp == sda_lp { sda_pi = Some(pi); }
+                if lp == scl_lp { scl_pi = Some(pi); }
+            }
+            let q = std::mem::take(&mut uno.i2c_tx_queue);
+            if let (Some(sp), Some(cp)) = (sda_pi, scl_pi) {
+                i2c_batches.push((sp, cp, q));
+            }
+        }
+        if !i2c_batches.is_empty() {
+            for (sda_pi, scl_pi, q) in i2c_batches {
+                for (sda_hi, scl_hi) in q {
+                    if let Some(orion_core::circuit::Part::Driver { volts, .. }) = sim.circuit.parts.get_mut(sda_pi) {
+                        *volts = if sda_hi { None } else { Some(0.0) };
+                    }
+                    if let Some(orion_core::circuit::Part::Driver { volts, .. }) = sim.circuit.parts.get_mut(scl_pi) {
+                        *volts = if scl_hi { None } else { Some(0.0) };
+                    }
+                    sim.resolve();
+                }
+            }
+            self.sol = sim.sol.clone();
+        } else if any_changed {
             sim.resolve();
             if sim.has_pwm() && !sim.probes.is_empty() && sim.trace.len() <= 4 {
                 sim.warm_up(self.scope_ms / 1000.0 * 10.0, 800.0);
@@ -2799,6 +3024,7 @@ impl Bb {
         self.multi_selected_motors.clear();
         self.multi_selected_servos.clear();
         self.multi_selected_hcsr04s.clear();
+        self.multi_selected_voms.clear();
         self.multi_selected_scopes.clear();
         self.multi_selected_supplies.clear();
         self.multi_selected_gens.clear();
@@ -2809,6 +3035,7 @@ impl Bb {
         self.sel_motor = None;
         self.sel_servo = None;
         self.sel_hcsr04 = None;
+        self.sel_vom = None;
         self.sel_scope = None;
         self.sel_supply_bench = None;
         self.sel_gen_bench = None;
@@ -2885,8 +3112,17 @@ impl Bb {
                 }
                 v
             }
-            orion_core::breadboard::FreePartKind::Lcd => {
-                (0..16).map(|i| Vec2::new(i as f32 - 7.5, -2.0)).collect()
+            orion_core::breadboard::FreePartKind::Lcd { size, .. } => {
+                let y = if *size == LcdSize::C20x4 { -4.2 } else { -2.0 };
+                (0..16).map(|i| Vec2::new(i as f32 - 7.5, y)).collect()
+            }
+            orion_core::breadboard::FreePartKind::LcdI2c { size, .. } => {
+                // 4 chân male thò ra bên trái xếp dọc: GND, VCC, SDA, SCL
+                let x = if *size == LcdSize::C20x4 { -11.5 } else { -9.4 };
+                (0..4).map(|i| Vec2::new(x, i as f32 - 1.5)).collect()
+            }
+            orion_core::breadboard::FreePartKind::Bjt { .. } => {
+                vec![Vec2::new(-1.0, 1.0), Vec2::new(0.0, 1.0), Vec2::new(1.0, 1.0)]
             }
         }
     }
@@ -2945,13 +3181,22 @@ impl Bb {
                 let names = ["g", "f", com, "a", "b", "e", "d", com, "c", "DP"];
                 names.get(pin as usize).map(|s| format!("7-Seg: {s}"))
             }
-            orion_core::breadboard::FreePartKind::Lcd => {
+            orion_core::breadboard::FreePartKind::Lcd { size, .. } => {
                 let names = [
                     "1: VSS (GND)", "2: VDD (5V)", "3: V0", "4: RS", "5: RW", "6: E",
                     "7: D0", "8: D1", "9: D2", "10: D3", "11: D4", "12: D5", "13: D6", "14: D7",
                     "15: A (LED+)", "16: K (LED-)",
                 ];
-                names.get(pin as usize).map(|s| format!("LCD {s}"))
+                names.get(pin as usize).map(|s| format!("{} {s}", size.label()))
+            }
+            orion_core::breadboard::FreePartKind::LcdI2c { size, .. } => {
+                let names = ["1: GND", "2: VCC (5V)", "3: SDA", "4: SCL"];
+                names.get(pin as usize).map(|s| format!("{} I2C {s}", size.label()))
+            }
+            orion_core::breadboard::FreePartKind::Bjt { pnp } => {
+                let tag = if *pnp { "BD140 (PNP)" } else { "BD139 (NPN)" };
+                let names = ["1: E (Emitter)", "2: C (Collector)", "3: B (Base)"];
+                names.get(pin as usize).map(|s| format!("{tag} {s}"))
             }
         }
     }
@@ -2970,7 +3215,22 @@ impl Bb {
             Tool::Dip => Some(FreePartKind::Dip { positions: self.dip_pos, on: vec![false; self.dip_pos as usize] }),
             Tool::Ic => Some(FreePartKind::Ic { kind: self.ic_kind.clone() }),
             Tool::SevenSeg => Some(FreePartKind::SevenSeg { color: self.led_color, common_anode: true }),
-            Tool::Lcd => Some(FreePartKind::Lcd),
+            Tool::Lcd => Some(FreePartKind::Lcd { size: LcdSize::C16x2, color: self.lcd_color }),
+            Tool::LcdI2c => Some(FreePartKind::LcdI2c {
+                addr: 0x27,
+                size: LcdSize::C16x2,
+                color: self.lcd_color,
+                contrast: default_lcd_i2c_contrast(),
+            }),
+            Tool::Lcd2004 => Some(FreePartKind::Lcd { size: LcdSize::C20x4, color: self.lcd_color }),
+            Tool::Lcd2004I2c => Some(FreePartKind::LcdI2c {
+                addr: 0x27,
+                size: LcdSize::C20x4,
+                color: self.lcd_color,
+                contrast: default_lcd_i2c_contrast(),
+            }),
+            Tool::BjtNpn => Some(FreePartKind::Bjt { pnp: false }),
+            Tool::BjtPnp => Some(FreePartKind::Bjt { pnp: true }),
             _ => None,
         }
     }
@@ -3112,7 +3372,17 @@ impl Bb {
             Placed::Dip { positions, flip, on, .. } => Some((K::Dip { positions: *positions, on: on.clone() }, if *flip { 2 } else { 0 })),
             Placed::Ic { kind, flip, .. } => Some((K::Ic { kind: kind.clone() }, if *flip { 2 } else { 0 })),
             Placed::SevenSeg { color, common_anode, .. } => Some((K::SevenSeg { color: *color, common_anode: *common_anode }, 0)),
-            Placed::Lcd { .. } => Some((K::Lcd, 0)),
+            Placed::Lcd { size, color, .. } => Some((K::Lcd { size: *size, color: *color }, 0)),
+            Placed::LcdI2c { addr, size, color, contrast, .. } => Some((
+                K::LcdI2c {
+                    addr: *addr,
+                    size: *size,
+                    color: *color,
+                    contrast: *contrast,
+                },
+                0,
+            )),
+            Placed::Bjt { pnp, .. } => Some((K::Bjt { pnp: *pnp }, 0)),
             Placed::Wire { .. } | Placed::Supply { .. } | Placed::Generator { .. } | Placed::Probe { .. } => None,
         }
     }
@@ -3378,6 +3648,7 @@ impl Bb {
         let motors = std::mem::take(&mut self.multi_selected_motors);
         let servos = std::mem::take(&mut self.multi_selected_servos);
         let hcsr04s = std::mem::take(&mut self.multi_selected_hcsr04s);
+        let voms = std::mem::take(&mut self.multi_selected_voms);
         let scopes = std::mem::take(&mut self.multi_selected_scopes);
         let supplies = std::mem::take(&mut self.multi_selected_supplies);
         let gens = std::mem::take(&mut self.multi_selected_gens);
@@ -3387,6 +3658,7 @@ impl Bb {
         del_desc(self, motors, Self::delete_motor, &mut count);
         del_desc(self, servos, Self::delete_servo, &mut count);
         del_desc(self, hcsr04s, Self::delete_hcsr04, &mut count);
+        del_desc(self, voms, Self::delete_vom, &mut count);
         del_desc(self, scopes, Self::delete_scope, &mut count);
         del_desc(self, supplies, Self::delete_supply_bench, &mut count);
         del_desc(self, gens, Self::delete_gen_bench, &mut count);
@@ -3650,6 +3922,7 @@ impl Bb {
                 Hole::Scope { board, .. } => scope_set.contains(&(*board as usize)),
                 Hole::Supply { board, .. } => supply_set.contains(&(*board as usize)),
                 Hole::Gen { board, .. } => gen_set.contains(&(*board as usize)),
+                Hole::Vom { .. } => false,
             }
         };
         parts.retain(|p| match p {
@@ -3773,6 +4046,7 @@ impl Bb {
                 let nb = gen_map.get(&(board as usize)).copied().unwrap_or(board as usize) as u8;
                 Some(Hole::Gen { board: nb, pin })
             }
+            Hole::Vom { .. } => None,
         }
     }
 
@@ -3834,10 +4108,26 @@ impl Bb {
                     None
                 }
             }
-            Placed::Lcd { col, row } => {
+            Placed::Lcd { col, row, size, color } => {
                 let nr = row as i16 + dr;
                 if nr >= 0 && nr < ROWS as i16 {
-                    Some(Placed::Lcd { col: shift_col_span(col, 16)?, row: nr as u8 })
+                    Some(Placed::Lcd { col: shift_col_span(col, 16)?, row: nr as u8, size, color })
+                } else {
+                    None
+                }
+            }
+            Placed::LcdI2c { col, row, addr, size, color, contrast } => {
+                let nr = row as i16 + dr;
+                if nr >= 0 && nr < ROWS as i16 {
+                    Some(Placed::LcdI2c { col: shift_col_span(col, 4)?, row: nr as u8, addr, size, color, contrast })
+                } else {
+                    None
+                }
+            }
+            Placed::Bjt { col, row, pnp } => {
+                let nr = row as i16 + dr;
+                if nr >= 0 && nr < ROWS as i16 {
+                    Some(Placed::Bjt { col: shift_col_span(col, 3)?, row: nr as u8, pnp })
                 } else {
                     None
                 }
@@ -4373,6 +4663,11 @@ impl Bb {
                 | Tool::Button
                 | Tool::SevenSeg
                 | Tool::Lcd
+                | Tool::LcdI2c
+                | Tool::Lcd2004
+                | Tool::Lcd2004I2c
+                | Tool::BjtNpn
+                | Tool::BjtPnp
                 | Tool::Supply
                 | Tool::Generator
                 | Tool::Probe
@@ -4396,6 +4691,11 @@ impl Bb {
             Tool::Button => "Nút bấm",
             Tool::SevenSeg => "7 đoạn",
             Tool::Lcd => "LCD 16×2",
+            Tool::LcdI2c => "LCD 16×2 I2C",
+            Tool::Lcd2004 => "LCD 20×4",
+            Tool::Lcd2004I2c => "LCD 20×4 I2C",
+            Tool::BjtNpn => "BD139",
+            Tool::BjtPnp => "BD140",
             Tool::Supply => "Nguồn 5V",
             Tool::Generator => "Máy phát",
             Tool::Probe => "Đầu đo",
@@ -4455,7 +4755,7 @@ impl Bb {
         self.pending = None;
         self.pending_bends.clear();
         match t {
-            Tool::Ic | Tool::Dip | Tool::Button | Tool::Pot | Tool::SevenSeg | Tool::Lcd | Tool::Probe => {
+            Tool::Ic | Tool::Dip | Tool::Button | Tool::Pot | Tool::SevenSeg | Tool::Lcd | Tool::LcdI2c | Tool::Lcd2004 | Tool::Lcd2004I2c | Tool::BjtNpn | Tool::BjtPnp | Tool::Probe => {
                 self.click(h);
             }
             Tool::Resistor | Tool::CapNonPol | Tool::CapPol | Tool::Led | Tool::Diode | Tool::Zener | Tool::Supply | Tool::Generator => {
@@ -4518,9 +4818,35 @@ impl Bb {
                 Some((b, col, _)) => self.board.add(Placed::SevenSeg { col: b as u16 * 64 + col as u16, color: self.led_color, common_anode: true }, lib).map(|_| self.touch()),
                 None => Err("Đặt LED 7 đoạn lên vùng lỗ giữa.".into()),
             },
-            Tool::Lcd => match main_col_row(h) {
-                Some((b, col, row)) => self.board.add(Placed::Lcd { col: b as u16 * 64 + col as u16, row }, lib).map(|_| self.touch()),
+            Tool::Lcd | Tool::Lcd2004 => match main_col_row(h) {
+                Some((b, col, row)) => self.board.add(
+                    Placed::Lcd {
+                        col: b as u16 * 64 + col as u16,
+                        row,
+                        size: if self.tool == Tool::Lcd2004 { LcdSize::C20x4 } else { LcdSize::C16x2 },
+                        color: self.lcd_color,
+                    },
+                    lib,
+                ).map(|_| self.touch()),
                 None => Err("Đặt LCD (16 chân một hàng) lên vùng lỗ giữa.".into()),
+            },
+            Tool::LcdI2c | Tool::Lcd2004I2c => match main_col_row(h) {
+                Some((b, col, row)) => self.board.add(
+                    Placed::LcdI2c {
+                        col: b as u16 * 64 + col as u16,
+                        row,
+                        addr: 0x27,
+                        size: if self.tool == Tool::Lcd2004I2c { LcdSize::C20x4 } else { LcdSize::C16x2 },
+                        color: self.lcd_color,
+                        contrast: default_lcd_i2c_contrast(),
+                    },
+                    lib,
+                ).map(|_| self.touch()),
+                None => Err("Đặt LCD I2C (4 chân một hàng) lên vùng lỗ giữa.".into()),
+            },
+            Tool::BjtNpn | Tool::BjtPnp => match main_col_row(h) {
+                Some((b, col, row)) => self.board.add(Placed::Bjt { col: b as u16 * 64 + col as u16, row, pnp: self.tool == Tool::BjtPnp }, lib).map(|_| self.touch()),
+                None => Err("Đặt transistor lên vùng lỗ giữa.".into()),
             },
             Tool::Probe => {
                 let ch = self.probe_ch;
@@ -4692,8 +5018,15 @@ impl Bb {
                 p.rect_filled(Rect::from_center_size(c, Vec2::new(11.0, 15.0)), 1.5, Color32::from_rgb(35, 38, 42));
                 p.text(c, Align2::CENTER_CENTER, "8", FontId::monospace(12.0), Color32::from_rgb(255, 70, 70));
             }
-            Tool::Lcd => {
+            Tool::Lcd | Tool::Lcd2004 => {
                 p.rect_filled(Rect::from_center_size(c, Vec2::new(16.0, 10.0)), 1.5, Color32::from_rgb(70, 160, 80));
+            }
+            Tool::LcdI2c | Tool::Lcd2004I2c => {
+                p.rect_filled(Rect::from_center_size(c, Vec2::new(16.0, 10.0)), 1.5, Color32::from_rgb(50, 118, 175));
+            }
+            Tool::BjtNpn | Tool::BjtPnp => {
+                p.rect_filled(Rect::from_center_size(c, Vec2::new(10.0, 13.0)), 1.5, Color32::from_rgb(42, 44, 48));
+                p.circle_filled(c + Vec2::new(0.0, -3.5), 2.0, Color32::from_rgb(200, 205, 212));
             }
             Tool::Supply => line(&[(2.0, -9.0), (-5.0, 2.0), (1.0, 2.0), (-2.0, 10.0), (6.0, -2.0), (0.0, -2.0)]),
             Tool::Generator => line(&[(-10.0, 0.0), (-6.0, 0.0), (-6.0, -6.0), (0.0, -6.0), (0.0, 6.0), (6.0, 6.0), (6.0, 0.0), (10.0, 0.0)]),
@@ -4788,10 +5121,31 @@ impl Bb {
                 }),
                 _ => None,
             },
-            Tool::Lcd => match local {
+            Tool::Lcd | Tool::Lcd2004 => match local {
                 Hole::Main { col, row } => (col + 16 <= COLS).then(|| Placed::Lcd {
                     col: bi as u16 * 64 + col as u16,
                     row,
+                    size: if t == Tool::Lcd2004 { LcdSize::C20x4 } else { LcdSize::C16x2 },
+                    color: self.lcd_color,
+                }),
+                _ => None,
+            },
+            Tool::LcdI2c | Tool::Lcd2004I2c => match local {
+                Hole::Main { col, row } => (col + 4 <= COLS).then(|| Placed::LcdI2c {
+                    col: bi as u16 * 64 + col as u16,
+                    row,
+                    addr: 0x27,
+                    size: if t == Tool::Lcd2004I2c { LcdSize::C20x4 } else { LcdSize::C16x2 },
+                    color: self.lcd_color,
+                    contrast: default_lcd_i2c_contrast(),
+                }),
+                _ => None,
+            },
+            Tool::BjtNpn | Tool::BjtPnp => match local {
+                Hole::Main { col, row } => (col + 3 <= COLS).then(|| Placed::Bjt {
+                    col: bi as u16 * 64 + col as u16,
+                    row,
+                    pnp: t == Tool::BjtPnp,
                 }),
                 _ => None,
             },
@@ -4835,7 +5189,9 @@ impl Bb {
             Placed::Button { col, .. } => Some(Hole::main_at((*col / 64) as u8, (*col % 64) as u8, 4)),
             Placed::SevenSeg { col, .. } => Some(Hole::main_at((*col / 64) as u8, (*col % 64) as u8, 2)),
             Placed::Pot { col, row, .. } => Some(Hole::main_at((*col / 64) as u8, (*col % 64) as u8, *row)),
-            Placed::Lcd { col, row } => Some(Hole::main_at((*col / 64) as u8, (*col % 64) as u8, *row)),
+            Placed::Lcd { col, row, .. } => Some(Hole::main_at((*col / 64) as u8, (*col % 64) as u8, *row)),
+            Placed::LcdI2c { col, row, .. } => Some(Hole::main_at((*col / 64) as u8, (*col % 64) as u8, *row)),
+            Placed::Bjt { col, row, .. } => Some(Hole::main_at((*col / 64) as u8, (*col % 64) as u8, *row)),
             Placed::Supply { plus, .. } => Some(*plus),
             Placed::Generator { out, .. } => Some(*out),
             Placed::Probe { hole, .. } => Some(*hole),
@@ -5261,13 +5617,16 @@ impl Bb {
                 Self::paint_seven_seg_face(p, center, 4.6 * u, 3.7 * u, rot, *color, alpha, seg_br);
                 r
             }
-            FreePartKind::Lcd => {
-                let sz = if (rot & 1) == 1 { Vec2::new(5.5 * u, 16.5 * u) } else { Vec2::new(16.5 * u, 5.5 * u) };
-                let r = Rect::from_center_size(center, sz);
-                p.rect_filled(r, 3.0, Color32::from_rgb(42, 128, 62).gamma_multiply(alpha));
-                p.rect_filled(r.shrink(0.6 * u), 2.0, Color32::from_rgb(138, 178, 72).gamma_multiply(alpha));
-                p.text(center, Align2::CENTER_CENTER, "LCD 16x2", FontId::monospace((0.9 * u).max(9.0)), Color32::from_rgb(22, 42, 18).gamma_multiply(alpha));
-                r
+            FreePartKind::Lcd { size, color } => {
+                let lcd_view = cidx.and_then(|ci| self.sol.lcd.get(&ci));
+                Self::paint_lcd_free(p, center, &pins, rot, u, alpha, *size, *color, lcd_view)
+            }
+            FreePartKind::LcdI2c { size, color, contrast, .. } => {
+                let lcd_view = cidx.and_then(|ci| self.sol.lcd.get(&ci));
+                Self::paint_lcd_i2c_free(p, center, &pins, rot, u, alpha, None, *size, *color, *contrast, lcd_view)
+            }
+            FreePartKind::Bjt { pnp } => {
+                Self::paint_bjt_body(p, pins[0], pins[1], pins[2], u, *pnp, alpha, None)
             }
         };
 
@@ -5279,6 +5638,254 @@ impl Bb {
         (hit, pins)
     }
 
+    fn lerp_color32(a: Color32, b: Color32, t: f32) -> Color32 {
+        let t = t.clamp(0.0, 1.0);
+        Color32::from_rgb(
+            (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8,
+            (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8,
+            (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,
+        )
+    }
+
+    fn lcd_screen_color(color: LcdColor, lcd_view: Option<&orion_core::circuit::LcdView>) -> Color32 {
+        match (color, lcd_view) {
+            (LcdColor::Green, Some(v)) if v.powered && v.backlight => {
+                let c = v.contrast_level.clamp(0.0, 1.0);
+                if c <= 0.70 {
+                    Self::lerp_color32(Color32::from_rgb(122, 166, 56), Color32::from_rgb(148, 196, 68), c / 0.70)
+                } else {
+                    Self::lerp_color32(Color32::from_rgb(148, 196, 68), Color32::from_rgb(138, 184, 60), (c - 0.70) / 0.30)
+                }
+            }
+            (LcdColor::Green, Some(v)) if v.powered => Color32::from_rgb(118, 152, 62),
+            (LcdColor::Green, _) => Color32::from_rgb(112, 142, 64),
+            (LcdColor::Blue, Some(v)) if v.powered && v.backlight => {
+                let c = v.contrast_level.clamp(0.0, 1.0);
+                if c <= 0.70 {
+                    Self::lerp_color32(Color32::from_rgb(20, 76, 158), Color32::from_rgb(36, 118, 212), c / 0.70)
+                } else {
+                    Self::lerp_color32(Color32::from_rgb(36, 118, 212), Color32::from_rgb(56, 142, 232), (c - 0.70) / 0.30)
+                }
+            }
+            (LcdColor::Blue, Some(v)) if v.powered => Color32::from_rgb(26, 62, 118),
+            (LcdColor::Blue, _) => Color32::from_rgb(24, 52, 98),
+        }
+    }
+
+    fn paint_lcd_dot_matrix(
+        p: &egui::Painter,
+        screen: Rect,
+        rot: u8,
+        alpha: f32,
+        size: LcdSize,
+        color: LcdColor,
+        lcd_view: Option<&orion_core::circuit::LcdView>,
+    ) {
+        let is_blue = color == LcdColor::Blue;
+        let cols = size.cols();
+        let rows = size.rows();
+        let r_dir = Self::rot_vec(Vec2::X, rot);
+        let d_dir = Self::rot_vec(Vec2::Y, rot);
+        let scr_w = if (rot & 1) == 1 { screen.height() } else { screen.width() };
+        let scr_h = if (rot & 1) == 1 { screen.width() } else { screen.height() };
+        let avail_w = (scr_w * 0.89).max(1.0);
+        let avail_h = (scr_h * 0.84).max(1.0);
+
+        let w_units = cols as f32 + (cols.saturating_sub(1) as f32) * 0.18;
+        let h_units = 1.6 * (rows as f32 + (rows.saturating_sub(1) as f32) * 0.16);
+        let cell_w = (avail_w / w_units).min(avail_h / h_units);
+        let cell_h = cell_w * 1.6;
+        let gap_x = cell_w * 0.18;
+        let gap_y = cell_h * 0.16;
+        let total_w = cols as f32 * cell_w + (cols.saturating_sub(1) as f32) * gap_x;
+        let total_h = rows as f32 * cell_h + (rows.saturating_sub(1) as f32) * gap_y;
+        let origin = screen.center() - r_dir * (total_w * 0.5) - d_dir * (total_h * 0.5);
+
+        let cell_pad_col = if is_blue {
+            Color32::from_rgba_unmultiplied(18, 56, 122, (72.0 * alpha) as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(92, 134, 42, (64.0 * alpha) as u8)
+        };
+        let off_dot_col = if is_blue {
+            Color32::from_rgba_unmultiplied(45, 98, 175, (48.0 * alpha) as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(78, 118, 34, (48.0 * alpha) as u8)
+        };
+
+        let active_view = lcd_view.filter(|v| v.powered && v.contrast > 0);
+        let (on_col, over_block) = if let Some(v) = active_view {
+            let c = v.contrast_level.clamp(0.0, 1.0);
+            let intensity = if c < 0.70 {
+                ((c - 0.12) / (0.70 - 0.12)).clamp(0.18, 1.0)
+            } else {
+                1.0
+            };
+            let base_on = if is_blue {
+                let target = if v.backlight {
+                    Color32::from_rgb(236, 246, 255)
+                } else {
+                    Color32::from_rgb(142, 182, 230)
+                };
+                Self::lerp_color32(Color32::from_rgb(45, 98, 175), target, intensity)
+            } else if v.contrast >= 3 {
+                Color32::from_rgb(12, 26, 10)
+            } else {
+                Self::lerp_color32(Color32::from_rgb(78, 118, 34), Color32::from_rgb(18, 38, 14), intensity)
+            };
+            let over = if v.contrast >= 3 {
+                if c > 0.85 { ((c - 0.85) / 0.15).clamp(0.35, 1.0) } else { 1.0 }
+            } else {
+                0.0
+            };
+            (base_on.gamma_multiply(alpha), over)
+        } else {
+            (Color32::TRANSPARENT, 0.0)
+        };
+        let over_col = if over_block > 0.0 {
+            Self::lerp_color32(off_dot_col, on_col, over_block)
+        } else {
+            off_dot_col
+        };
+
+        let blink_on = if active_view.is_some_and(|v| v.blink && v.cursor.is_some()) {
+            ((p.ctx().input(|i| i.time) * 2.0) as i64) % 2 == 0
+        } else {
+            false
+        };
+
+        let cell_sz = if (rot & 1) == 1 { Vec2::new(cell_h, cell_w) } else { Vec2::new(cell_w, cell_h) };
+        let pix_step_x = cell_w / 5.0;
+        let pix_step_y = cell_h / 8.0;
+        let dot_w = (pix_step_x * 0.80).max(0.6);
+        let dot_h = (pix_step_y * 0.80).max(0.6);
+        let dot_sz = if (rot & 1) == 1 { Vec2::new(dot_h, dot_w) } else { Vec2::new(dot_w, dot_h) };
+        let draw_off_dots = pix_step_x >= 0.75;
+
+        for row in 0..rows {
+            for col in 0..cols {
+                let cell_tl = origin + r_dir * (col as f32 * (cell_w + gap_x)) + d_dir * (row as f32 * (cell_h + gap_y));
+                let cell_c = cell_tl + r_dir * (cell_w * 0.5) + d_dir * (cell_h * 0.5);
+                p.rect_filled(Rect::from_center_size(cell_c, cell_sz), 0.0, cell_pad_col);
+
+                let active_bm = active_view.map(|v| {
+                    let mut bm = if v.contrast >= 3 && over_block >= 0.99 {
+                        [0x1F; 8]
+                    } else {
+                        v.cell_bitmap(row, col)
+                    };
+                    if v.cursor == Some((row, col)) {
+                        if v.cursor_on {
+                            bm[7] = 0x1F;
+                        }
+                        if v.blink && blink_on {
+                            bm = [0x1F; 8];
+                        }
+                    }
+                    bm
+                });
+
+                if !draw_off_dots && active_bm.is_none() && over_block <= 0.0 {
+                    continue;
+                }
+                for pr in 0..8usize {
+                    let row_bits = active_bm.map_or(0, |bm| bm[pr]);
+                    for pc in 0..5usize {
+                        let on = active_bm.is_some() && ((row_bits >> (4 - pc)) & 1) != 0;
+                        if on || draw_off_dots || over_block > 0.0 {
+                            let pc_pos = cell_tl
+                                + r_dir * ((pc as f32 + 0.5) * pix_step_x)
+                                + d_dir * ((pr as f32 + 0.5) * pix_step_y);
+                            p.rect_filled(
+                                Rect::from_center_size(pc_pos, dot_sz),
+                                0.0,
+                                if on { on_col } else { over_col },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn paint_lcd_free(
+        p: &egui::Painter,
+        center: Pos2,
+        pins: &[Pos2],
+        rot: u8,
+        u: f32,
+        alpha: f32,
+        size: LcdSize,
+        color: LcdColor,
+        lcd_view: Option<&orion_core::circuit::LcdView>,
+    ) -> Rect {
+        let r_dir = Self::rot_vec(Vec2::X, rot);
+        let d_dir = Self::rot_vec(Vec2::Y, rot);
+        let swap_sz = |w: f32, h: f32| if (rot & 1) == 1 { Vec2::new(h, w) } else { Vec2::new(w, h) };
+
+        let (pcb_w, pcb_h, y_off) = match size {
+            LcdSize::C16x2 => (18.0 * u, 6.4 * u, 0.75 * u),
+            LcdSize::C20x4 => (21.4 * u, 10.8 * u, 0.75 * u),
+        };
+        let pcb_center = center + d_dir * y_off;
+        let pcb = Rect::from_center_size(pcb_center, swap_sz(pcb_w, pcb_h));
+
+        p.rect_filled(pcb, 3.5, Color32::from_rgb(92, 148, 96).gamma_multiply(alpha));
+        p.rect_stroke(pcb, 3.5, Stroke::new(1.2_f32, Color32::from_rgb(62, 108, 66).gamma_multiply(alpha)), StrokeKind::Inside);
+
+        let hx = pcb_w * 0.5 - 0.65 * u;
+        let hy = pcb_h * 0.5 - 0.65 * u;
+        let hole_r = (0.30 * u).max(1.6);
+        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let hc = pcb_center + Self::rot_vec(Vec2::new(sx * hx, sy * hy), rot);
+            p.circle_filled(hc, hole_r, Color32::from_rgb(242, 244, 246).gamma_multiply(alpha));
+            p.circle_stroke(hc, hole_r, Stroke::new(0.8_f32, Color32::from_rgb(160, 175, 162).gamma_multiply(alpha)));
+        }
+
+        let bezel_c = pcb_center + d_dir * (0.30 * u);
+        let bezel_sz = swap_sz((pcb_w - 2.3 * u).max(4.0), (pcb_h - 2.1 * u).max(4.0));
+        let bezel = Rect::from_center_size(bezel_c, bezel_sz);
+        p.rect_filled(bezel.translate(d_dir * (0.14 * u)), 2.5, Color32::from_rgba_unmultiplied(20, 42, 22, (70.0 * alpha) as u8));
+        p.rect_filled(bezel, 2.5, Color32::from_rgb(24, 26, 30).gamma_multiply(alpha));
+        let rim_half = (pcb_w - 2.9 * u).max(2.0) * 0.5;
+        let rim_off = (pcb_h - 2.3 * u).max(2.0) * 0.5;
+        p.line_segment(
+            [bezel_c - r_dir * rim_half - d_dir * rim_off, bezel_c + r_dir * rim_half - d_dir * rim_off],
+            Stroke::new(1.0_f32, Color32::from_rgb(66, 70, 76).gamma_multiply(alpha)),
+        );
+        p.line_segment(
+            [bezel_c - r_dir * rim_half + d_dir * rim_off, bezel_c + r_dir * rim_half + d_dir * rim_off],
+            Stroke::new(1.0_f32, Color32::from_rgb(66, 70, 76).gamma_multiply(alpha)),
+        );
+
+        let screen = bezel.shrink2(swap_sz(0.45 * u, 0.45 * u));
+        let scr_col = Self::lcd_screen_color(color, lcd_view);
+        p.rect_filled(screen, 1.8, scr_col.gamma_multiply(alpha));
+
+        let labels = ["GND", "VCC", "V0", "RS", "RW", "E", "D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7", "A", "K"];
+        let pad_r = (0.34 * u).max(1.8);
+        let hole_inner_r = (0.15 * u).max(0.8);
+        for (i, &pt) in pins.iter().enumerate() {
+            p.circle_filled(pt, pad_r, Color32::from_rgb(208, 194, 134).gamma_multiply(alpha));
+            p.circle_stroke(pt, pad_r, Stroke::new(0.7_f32, Color32::from_rgb(142, 132, 86).gamma_multiply(alpha)));
+            p.circle_filled(pt, hole_inner_r, Color32::from_rgb(245, 246, 248).gamma_multiply(alpha));
+            if u >= 7.0 {
+                if let Some(lbl) = labels.get(i) {
+                    let lp = pt + d_dir * (0.58 * u);
+                    p.text(
+                        lp,
+                        Align2::CENTER_CENTER,
+                        *lbl,
+                        FontId::monospace((0.36 * u).max(4.5)),
+                        Color32::from_rgb(240, 246, 240).gamma_multiply(alpha),
+                    );
+                }
+            }
+        }
+
+        Self::paint_lcd_dot_matrix(p, screen, rot, alpha, size, color, lcd_view);
+        pcb
+    }
+
     fn paint_lcd_module(
         p: &egui::Painter,
         at: &dyn Fn(Hole) -> Pos2,
@@ -5286,6 +5893,8 @@ impl Bb {
         u: f32,
         alpha: f32,
         outline: Option<Stroke>,
+        size: LcdSize,
+        color: LcdColor,
         lcd_view: Option<&orion_core::circuit::LcdView>,
     ) -> Rect {
         let p0 = at(ps[0]);
@@ -5302,9 +5911,11 @@ impl Bb {
         let d_dir = Self::rot_vec(Vec2::Y, rot);
         let swap_sz = |w: f32, h: f32| if (rot & 1) == 1 { Vec2::new(h, w) } else { Vec2::new(w, h) };
 
-        let pcb_w = (p15 - p0).length() + 3.0 * u;
-        let pcb_h = 6.2 * u;
-        let pcb_center = p0.lerp(p15, 0.5) - d_dir * (2.55 * u);
+        let (pcb_w, pcb_h) = match size {
+            LcdSize::C16x2 => ((p15 - p0).length() + 3.0 * u, 6.2 * u),
+            LcdSize::C20x4 => ((p15 - p0).length() + 6.4 * u, 10.6 * u),
+        };
+        let pcb_center = p0.lerp(p15, 0.5) - d_dir * (pcb_h * 0.5 - 0.55 * u);
         let pcb = Rect::from_center_size(pcb_center, swap_sz(pcb_w, pcb_h));
 
         // Bo mạch xanh lá giống hình mẫu
@@ -5327,15 +5938,20 @@ impl Bb {
         let bezel_sz = swap_sz((pcb_w - 2.3 * u).max(4.0), (pcb_h - 2.1 * u).max(4.0));
         let bezel = Rect::from_center_size(bezel_c, bezel_sz);
         p.rect_filled(bezel.translate(d_dir * (0.14 * u)), 2.5, Color32::from_rgba_unmultiplied(20, 42, 22, (70.0 * alpha) as u8));
-        p.rect_filled(bezel, 2.5, Color32::from_rgb(42, 46, 50).gamma_multiply(alpha));
+        p.rect_filled(bezel, 2.5, Color32::from_rgb(24, 26, 30).gamma_multiply(alpha));
+        let rim_half = (pcb_w - 2.9 * u).max(2.0) * 0.5;
+        let rim_off = (pcb_h - 2.3 * u).max(2.0) * 0.5;
+        p.line_segment(
+            [bezel_c - r_dir * rim_half - d_dir * rim_off, bezel_c + r_dir * rim_half - d_dir * rim_off],
+            Stroke::new(1.0_f32, Color32::from_rgb(66, 70, 76).gamma_multiply(alpha)),
+        );
+        p.line_segment(
+            [bezel_c - r_dir * rim_half + d_dir * rim_off, bezel_c + r_dir * rim_half + d_dir * rim_off],
+            Stroke::new(1.0_f32, Color32::from_rgb(66, 70, 76).gamma_multiply(alpha)),
+        );
 
-        // Màn hình LCD xanh lá
         let screen = bezel.shrink2(swap_sz(0.45 * u, 0.45 * u));
-        let scr_col = match lcd_view {
-            Some(v) if v.powered && v.backlight => Color32::from_rgb(148, 206, 72),
-            Some(v) if v.powered => Color32::from_rgb(122, 174, 58),
-            _ => Color32::from_rgb(112, 162, 58),
-        };
+        let scr_col = Self::lcd_screen_color(color, lcd_view);
         p.rect_filled(screen, 1.8, scr_col.gamma_multiply(alpha));
 
         // 16 điểm hàn đặt đúng tại vị trí nối dây at(ps[i])
@@ -5361,25 +5977,246 @@ impl Bb {
             }
         }
 
-        // Hiển thị nội dung LCD nếu có hoặc nhãn mặc định
-        let _ = r_dir;
-        if u >= 4.0 {
-            if let Some(v) = lcd_view.filter(|v| v.powered && v.contrast > 0) {
-                let txt = format!("{}\n{}", v.lines[0].trim_end(), v.lines[1].trim_end());
-                let fg = Color32::from_rgb(20, 44, 18).gamma_multiply(alpha);
-                p.text(screen.center(), Align2::CENTER_CENTER, txt, FontId::monospace((0.68 * u).max(6.0)), fg);
-            } else {
+        // Hiển thị ma trận điểm ảnh
+        Self::paint_lcd_dot_matrix(p, screen, rot, alpha, size, color, lcd_view);
+
+        pcb
+    }
+
+    fn paint_lcd_i2c_pcb(
+        p: &egui::Painter,
+        pcb_center: Pos2,
+        pcb_w: f32,
+        pcb_h: f32,
+        rot: u8,
+        u: f32,
+        alpha: f32,
+        outline: Option<Stroke>,
+        left_pins: bool,
+        size: LcdSize,
+        color: LcdColor,
+        contrast: f64,
+        lcd_view: Option<&orion_core::circuit::LcdView>,
+    ) -> Rect {
+        let d_dir = Self::rot_vec(Vec2::Y, rot);
+        let r_dir = Self::rot_vec(Vec2::X, rot);
+        let swap_sz = |w: f32, h: f32| if (rot & 1) == 1 { Vec2::new(h, w) } else { Vec2::new(w, h) };
+        let pcb = Rect::from_center_size(pcb_center, swap_sz(pcb_w, pcb_h));
+
+        p.rect_filled(pcb, 3.5, Color32::from_rgb(92, 148, 96).gamma_multiply(alpha));
+        let border = outline.unwrap_or_else(|| Stroke::new(1.2_f32, Color32::from_rgb(62, 108, 66).gamma_multiply(alpha)));
+        p.rect_stroke(pcb, 3.5, border, if outline.is_some() { StrokeKind::Outside } else { StrokeKind::Inside });
+
+        // 4 lỗ bắt vít ở 4 góc
+        let hx = pcb_w * 0.5 - 0.65 * u;
+        let hy = pcb_h * 0.5 - 0.65 * u;
+        let hole_r = (0.30 * u).max(1.6);
+        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let hc = pcb_center + Self::rot_vec(Vec2::new(sx * hx, sy * hy), rot);
+            p.circle_filled(hc, hole_r, Color32::from_rgb(242, 244, 246).gamma_multiply(alpha));
+            p.circle_stroke(hc, hole_r, Stroke::new(0.8_f32, Color32::from_rgb(160, 175, 162).gamma_multiply(alpha)));
+        }
+
+        // 16 chấm hàn phía trên của module I2C
+        for i in 0..16 {
+            let x_off = -pcb_w * 0.5 + 1.9 * u + i as f32 * (pcb_w - 6.0 * u) / 15.0;
+            let sp = pcb_center + r_dir * x_off - d_dir * (pcb_h * 0.5 - 0.45 * u);
+            p.circle_filled(sp, (0.20 * u).max(1.2), Color32::from_rgb(218, 222, 226).gamma_multiply(alpha));
+        }
+
+        // Chiết áp chỉnh độ tương phản/sáng tối trên module I2C
+        let trim_c = if left_pins {
+            pcb_center + r_dir * (pcb_w * 0.5 - 2.35 * u) - d_dir * (pcb_h * 0.5 - 0.58 * u)
+        } else {
+            pcb_center + r_dir * (pcb_w * 0.5 - 2.35 * u) + d_dir * (pcb_h * 0.5 - 0.68 * u)
+        };
+        let trim_rect = Rect::from_center_size(trim_c, swap_sz(1.05 * u, 0.85 * u));
+        p.rect_filled(trim_rect, 1.2, Color32::from_rgb(28, 92, 186).gamma_multiply(alpha));
+        p.rect_stroke(trim_rect, 1.2, Stroke::new(0.7_f32, Color32::from_rgb(16, 52, 114).gamma_multiply(alpha)), StrokeKind::Inside);
+        let screw_r = (0.30 * u).max(1.5);
+        p.circle_filled(trim_c, screw_r, Color32::from_rgb(216, 220, 226).gamma_multiply(alpha));
+        let ang = -2.2 + (contrast.clamp(0.0, 1.0) as f32) * 4.4;
+        let dir1 = Self::rot_vec(Vec2::new(ang.cos(), ang.sin()), rot) * (screw_r * 0.72);
+        let dir2 = Self::rot_vec(Vec2::new(-ang.sin(), ang.cos()), rot) * (screw_r * 0.50);
+        let slot_stroke = Stroke::new((0.14 * u).max(0.9), Color32::from_rgb(54, 62, 74).gamma_multiply(alpha));
+        p.line_segment([trim_c - dir1, trim_c + dir1], slot_stroke);
+        p.line_segment([trim_c - dir2, trim_c + dir2], slot_stroke);
+
+        // Khung viền đen & màn hình LCD
+        let (bezel_c, bw, bh) = if left_pins {
+            (pcb_center + r_dir * (0.55 * u) + d_dir * (0.05 * u), (pcb_w - 3.4 * u).max(4.0), (pcb_h - 2.2 * u).max(4.0))
+        } else {
+            (pcb_center - d_dir * (0.25 * u), (pcb_w - 2.6 * u).max(4.0), (pcb_h - 2.25 * u).max(4.0))
+        };
+        let bezel = Rect::from_center_size(bezel_c, swap_sz(bw, bh));
+        p.rect_filled(bezel.translate(d_dir * (0.12 * u)), 2.5, Color32::from_rgba_unmultiplied(16, 36, 20, (70.0 * alpha) as u8));
+        p.rect_filled(bezel, 2.5, Color32::from_rgb(24, 26, 30).gamma_multiply(alpha));
+        let rim_half = (bw - 0.6 * u).max(2.0) * 0.5;
+        let rim_off = (bh - 0.22 * u).max(2.0) * 0.5;
+        p.line_segment(
+            [bezel_c - r_dir * rim_half - d_dir * rim_off, bezel_c + r_dir * rim_half - d_dir * rim_off],
+            Stroke::new(1.0_f32, Color32::from_rgb(66, 70, 76).gamma_multiply(alpha)),
+        );
+        p.line_segment(
+            [bezel_c - r_dir * rim_half + d_dir * rim_off, bezel_c + r_dir * rim_half + d_dir * rim_off],
+            Stroke::new(1.0_f32, Color32::from_rgb(66, 70, 76).gamma_multiply(alpha)),
+        );
+
+        let screen = bezel.shrink2(swap_sz(0.45 * u, 0.45 * u));
+        let scr_col = Self::lcd_screen_color(color, lcd_view);
+        p.rect_filled(screen, 1.8, scr_col.gamma_multiply(alpha));
+
+        Self::paint_lcd_dot_matrix(p, screen, rot, alpha, size, color, lcd_view);
+        pcb
+    }
+
+    fn paint_lcd_i2c_free(
+        p: &egui::Painter,
+        center: Pos2,
+        pins: &[Pos2],
+        rot: u8,
+        u: f32,
+        alpha: f32,
+        outline: Option<Stroke>,
+        size: LcdSize,
+        color: LcdColor,
+        contrast: f64,
+        lcd_view: Option<&orion_core::circuit::LcdView>,
+    ) -> Rect {
+        let r_dir = Self::rot_vec(Vec2::X, rot);
+        let d_dir = Self::rot_vec(Vec2::Y, rot);
+        let swap_sz = |w: f32, h: f32| if (rot & 1) == 1 { Vec2::new(h, w) } else { Vec2::new(w, h) };
+        let (pcb_w, pcb_h) = match size {
+            LcdSize::C16x2 => (16.8 * u, 6.6 * u),
+            LcdSize::C20x4 => (21.0 * u, 10.8 * u),
+        };
+        let pcb = Self::paint_lcd_i2c_pcb(p, center, pcb_w, pcb_h, rot, u, alpha, outline, true, size, color, contrast, lcd_view);
+        let collar_c = center - r_dir * (pcb_w * 0.5 + 0.14 * u);
+        let collar = Rect::from_center_size(collar_c, swap_sz(0.32 * u, 3.8 * u));
+        p.rect_filled(collar, 1.2, Color32::from_rgb(28, 30, 34).gamma_multiply(alpha));
+        let labels = ["GND", "VCC", "SDA", "SCL"];
+        let pin_w = (0.26 * u).max(1.6);
+        for (i, &pt) in pins.iter().enumerate() {
+            // Chân male kim loại thò thẳng ra phía bên trái bo mạch
+            let edge = pt + r_dir * (1.0 * u);
+            p.line_segment([pt, edge], Stroke::new(pin_w, Color32::from_rgb(212, 216, 222).gamma_multiply(alpha)));
+            p.circle_filled(pt, (0.14 * u).max(1.0), Color32::from_rgb(235, 238, 242).gamma_multiply(alpha));
+            if u >= 5.0 {
+                if let Some(lbl) = labels.get(i) {
+                    p.text(
+                        edge + r_dir * (0.95 * u),
+                        Align2::CENTER_CENTER,
+                        *lbl,
+                        FontId::monospace((0.38 * u).max(4.8)),
+                        Color32::from_rgb(240, 246, 240).gamma_multiply(alpha),
+                    );
+                }
+            }
+        }
+        let _ = d_dir;
+        pcb
+    }
+
+    fn paint_lcd_i2c_placed(
+        p: &egui::Painter,
+        at: &dyn Fn(Hole) -> Pos2,
+        ps: &[Hole],
+        u: f32,
+        alpha: f32,
+        outline: Option<Stroke>,
+        size: LcdSize,
+        color: LcdColor,
+        contrast: f64,
+        lcd_view: Option<&orion_core::circuit::LcdView>,
+    ) -> Rect {
+        let p0 = at(ps[0]);
+        let (pcb_w, pcb_h) = match size {
+            LcdSize::C16x2 => (16.8 * u, 6.6 * u),
+            LcdSize::C20x4 => (21.0 * u, 10.8 * u),
+        };
+        let pcb_center = Pos2::new(p0.x + (pcb_w * 0.5 - 2.0 * u), p0.y - 1.0 * u - pcb_h * 0.5);
+        let pcb = Self::paint_lcd_i2c_pcb(p, pcb_center, pcb_w, pcb_h, 0, u, alpha, outline, false, size, color, contrast, lcd_view);
+        let collar = Rect::from_min_max(
+            Pos2::new(p0.x - 0.38 * u, pcb.bottom() - 0.04 * u),
+            Pos2::new(at(ps[3]).x + 0.38 * u, pcb.bottom() + 0.28 * u),
+        );
+        p.rect_filled(collar, 1.2, Color32::from_rgb(28, 30, 34).gamma_multiply(alpha));
+        let labels = ["GND", "VCC", "SDA", "SCL"];
+        let pin_w = (0.24 * u).max(1.4);
+        for (i, &hp) in ps.iter().enumerate() {
+            let pt = at(hp);
+            let edge = Pos2::new(pt.x, pcb.bottom());
+            // Cả 4 chân GND, VCC, SDA, SCL đều đi thẳng đứng xuống lỗ breadboard, không bẻ góc 90 độ
+            p.line_segment([edge, pt], Stroke::new(pin_w, Color32::from_rgb(208, 212, 218).gamma_multiply(alpha)));
+            p.circle_filled(pt, (0.22 * u).max(1.2), Color32::from_rgb(225, 228, 232).gamma_multiply(alpha));
+            if u >= 5.0 {
+                if let Some(lbl) = labels.get(i) {
+                    p.text(
+                        Pos2::new(pt.x, pcb.bottom() - 0.42 * u),
+                        Align2::CENTER_CENTER,
+                        *lbl,
+                        FontId::monospace((0.36 * u).max(4.5)),
+                        Color32::from_rgb(240, 246, 240).gamma_multiply(alpha),
+                    );
+                }
+            }
+        }
+        pcb
+    }
+
+    fn paint_bjt_body(
+        p: &egui::Painter,
+        pe: Pos2,
+        pc: Pos2,
+        pb: Pos2,
+        u: f32,
+        pnp: bool,
+        alpha: f32,
+        outline: Option<Stroke>,
+    ) -> Rect {
+        let mid = pc;
+        let dir = if (pb - pe).length() > 1e-3 { (pb - pe).normalized() } else { Vec2::X };
+        let up = Vec2::new(dir.y, -dir.x);
+        let leg_c = Color32::from_rgb(190, 196, 204).gamma_multiply(alpha);
+        let leg_w = (0.24 * u).max(1.4);
+        let body_bot = mid + up * (0.9 * u);
+        for &pt in &[pe, pc, pb] {
+            p.line_segment([pt, pt + up * (0.95 * u)], Stroke::new(leg_w, leg_c));
+        }
+        let body_c = body_bot + up * (1.35 * u);
+        let horiz = dir.x.abs() >= dir.y.abs();
+        let sz = if horiz { Vec2::new(2.6 * u, 2.7 * u) } else { Vec2::new(2.7 * u, 2.6 * u) };
+        let body = Rect::from_center_size(body_c, sz);
+        p.rect_filled(body, 2.0, Color32::from_rgb(38, 40, 44).gamma_multiply(alpha));
+        if let Some(st) = outline {
+            p.rect_stroke(body, 2.0, st, StrokeKind::Outside);
+        } else {
+            p.rect_stroke(body, 2.0, Stroke::new(1.0_f32, Color32::from_rgb(72, 76, 84).gamma_multiply(alpha)), StrokeKind::Inside);
+        }
+        // Lỗ bắt tản nhiệt ở phần trên thân TO-126
+        let hole_c = body_c + up * (0.65 * u);
+        p.circle_filled(hole_c, (0.42 * u).max(2.0), Color32::from_rgb(195, 200, 208).gamma_multiply(alpha));
+        p.circle_filled(hole_c, (0.20 * u).max(1.0), Color32::from_rgb(240, 242, 245).gamma_multiply(alpha));
+        if u >= 5.0 {
+            let name = if pnp { "BD140" } else { "BD139" };
+            p.text(
+                body_c - up * (0.25 * u),
+                Align2::CENTER_CENTER,
+                name,
+                FontId::monospace((0.52 * u).max(5.5)),
+                Color32::from_rgb(222, 226, 232).gamma_multiply(alpha),
+            );
+            for (pt, lbl) in [(pe, "E"), (pc, "C"), (pb, "B")] {
                 p.text(
-                    screen.center(),
+                    pt + up * (1.12 * u),
                     Align2::CENTER_CENTER,
-                    "LCD 16x2",
-                    FontId::monospace((0.75 * u).max(6.0)),
-                    Color32::from_rgb(24, 48, 22).gamma_multiply(alpha),
+                    lbl,
+                    FontId::monospace((0.36 * u).max(4.5)),
+                    Color32::from_rgb(185, 195, 208).gamma_multiply(alpha),
                 );
             }
         }
-
-        pcb
+        body.union(Rect::from_two_pos(pe, pb).expand(0.3 * u))
     }
 
     /// Tạo đường polyline 2D với các góc bo tròn (fillet) tại các điểm uốn trung gian.
@@ -5618,9 +6455,17 @@ impl Bb {
                 p.rect_filled(rect, 3.5, Color32::from_rgb(28, 31, 36).gamma_multiply(alpha));
                 p.rect_stroke(rect, 3.5, outline, StrokeKind::Outside);
             }
-            Placed::Lcd { col, row } => {
+            Placed::Lcd { col, row, size, color } => {
                 let ps = lcd_pins(*col, *row);
-                Self::paint_lcd_module(p, at, &ps, u, alpha, Some(outline), None);
+                Self::paint_lcd_module(p, at, &ps, u, alpha, Some(outline), *size, *color, None);
+            }
+            Placed::LcdI2c { col, row, size, color, contrast, .. } => {
+                let ps = lcd_i2c_pins(*col, *row);
+                Self::paint_lcd_i2c_placed(p, at, &ps, u, alpha, Some(outline), *size, *color, *contrast, None);
+            }
+            Placed::Bjt { col, row, pnp } => {
+                let ps = bjt_pins(*col, *row);
+                Self::paint_bjt_body(p, at(ps[0]), at(ps[1]), at(ps[2]), u, *pnp, alpha, Some(outline));
             }
             Placed::Supply { plus, minus, volts, .. } => {
                 let (pp, pm) = (at(*plus), at(*minus));
@@ -5844,6 +6689,12 @@ impl Bb {
                 (i, Rect::from_min_size(Pos2::new(o.x, board_top) + *off * scale, hcsr04_size), *dist)
             }).collect()
         } else { vec![] };
+        let vom_size = crate::mod_view::VOM_SIZE * kit_scale;
+        let vom_rects: Vec<(usize, Rect, bool, u8)> = if self.sandbox {
+            self.voms.iter().enumerate().map(|(i, (off, pwr, mode))| {
+                (i, Rect::from_min_size(Pos2::new(o.x, board_top) + *off * scale, vom_size), *pwr, *mode)
+            }).collect()
+        } else { vec![] };
         let scope_size = SCOPE_SIZE * kit_scale;
         let scope_rects: Vec<(usize, Rect)> = if self.sandbox {
             self.scopes.iter().enumerate().map(|(i, sc)| {
@@ -5922,6 +6773,11 @@ impl Bb {
                 if let Hole::Hcsr04 { board, pin } = mapped {
                     if let (Some((_, hr, _)), Some(lp)) = (hcsr04_rects.iter().find(|(i, _, _)| *i == board as usize), crate::mod_view::hcsr04_pin_pos(pin)) {
                         return hr.min + lp.to_vec2() * kit_scale;
+                    }
+                }
+                if let Hole::Vom { board, pin } = mapped {
+                    if let (Some((_, vr, _, _)), Some(lp)) = (vom_rects.iter().find(|(i, _, _, _)| *i == board as usize), crate::mod_view::vom_pin_pos(pin)) {
+                        return vr.min + lp.to_vec2() * kit_scale;
                     }
                 }
                 if let Hole::Scope { board, pin } = mapped {
@@ -6046,6 +6902,26 @@ impl Bb {
             crate::mod_view::paint_hcsr04(&p, hr, dist_cm, powered);
         }
         let mut over_scope_control = false;
+        for &(vi, vr, pwr, mode) in &vom_rects {
+            if self.sel_vom == Some(vi) || self.multi_selected_voms.contains(&vi) {
+                p.rect_stroke(vr.expand(3.0), 6.0, Stroke::new(2.5_f32, Color32::from_rgb(255, 235, 110)), StrokeKind::Outside);
+            }
+            let disp = self.compute_vom_display(vi, pwr, mode);
+            let (pwr_clicked, sel_clicked, over_vom_ctrl) = crate::mod_view::paint_vom(ui, &p, vr, vi, &disp);
+            if over_vom_ctrl {
+                over_scope_control = true;
+            }
+            if pwr_clicked {
+                if let Some(v) = self.voms.get_mut(vi) {
+                    v.1 = !v.1;
+                }
+            }
+            if sel_clicked {
+                if let Some(v) = self.voms.get_mut(vi) {
+                    v.2 = (v.2 + 1) % 2;
+                }
+            }
+        }
         let sim_trace_snapshot = self.sim.as_ref().map(|s| (s.probes.clone(), s.trace.clone(), s.t));
         for si in 0..scope_rects.len() {
             let (_, sr) = scope_rects[si];
@@ -6498,11 +7374,22 @@ impl Bb {
                         Self::paint_seven_seg_face(&p, rect.center(), face_w, face_h, rot, *color, 1.0, seg_br);
                         part_rects.push((bi, rect));
                     }
-                    Placed::Lcd { col, row } => {
+                    Placed::Lcd { col, row, size, color } => {
                         let ps = lcd_pins(*col, *row);
                         let lcd_view = cidx.and_then(|ci| self.sol.lcd.get(&ci));
-                        let pcb = Self::paint_lcd_module(&p, &at, &ps, u, 1.0, None, lcd_view);
+                        let pcb = Self::paint_lcd_module(&p, &at, &ps, u, 1.0, None, *size, *color, lcd_view);
                         part_rects.push((bi, pcb));
+                    }
+                    Placed::LcdI2c { col, row, size, color, contrast, .. } => {
+                        let ps = lcd_i2c_pins(*col, *row);
+                        let lcd_view = cidx.and_then(|ci| self.sol.lcd.get(&ci));
+                        let pcb = Self::paint_lcd_i2c_placed(&p, &at, &ps, u, 1.0, None, *size, *color, *contrast, lcd_view);
+                        part_rects.push((bi, pcb));
+                    }
+                    Placed::Bjt { col, row, pnp } => {
+                        let ps = bjt_pins(*col, *row);
+                        let r = Self::paint_bjt_body(&p, at(ps[0]), at(ps[1]), at(ps[2]), u, *pnp, 1.0, None);
+                        part_rects.push((bi, r));
                     }
                     Placed::Supply { plus, minus, volts, on } => {
                         let (pp, pm) = (at(*plus), at(*minus));
@@ -6974,6 +7861,11 @@ impl Bb {
                         consider(Hole::Hcsr04 { board: hi as u8, pin });
                     }
                 }
+                for &(vi, _, _, _) in &vom_rects {
+                    for pin in 0..3u8 {
+                        consider(Hole::Vom { board: vi as u8, pin });
+                    }
+                }
                 for &(si, _) in &scope_rects {
                     for pin in 0..4u8 {
                         consider(Hole::Scope { board: si as u8, pin });
@@ -7016,7 +7908,7 @@ impl Bb {
             best.map(|x| x.1)
         };
 
-        let drag_ptr = if self.palette_drag.is_some() || self.palette_drag_fpga.is_some() || self.palette_drag_bb || self.palette_drag_uno.is_some() || self.palette_drag_l298n || self.palette_drag_motor || self.palette_drag_servo || self.palette_drag_hcsr04 || self.palette_drag_scope || self.palette_drag_supply || self.palette_drag_gen {
+        let drag_ptr = if self.palette_drag.is_some() || self.palette_drag_fpga.is_some() || self.palette_drag_bb || self.palette_drag_uno.is_some() || self.palette_drag_l298n || self.palette_drag_motor || self.palette_drag_servo || self.palette_drag_hcsr04 || self.palette_drag_vom || self.palette_drag_scope || self.palette_drag_supply || self.palette_drag_gen {
             ui.input(|i| i.pointer.latest_pos())
         } else {
             None
@@ -7293,6 +8185,27 @@ impl Bb {
             } else if let Some(pos) = drag_ptr.filter(|pt| bench_rect.contains(*pt)) {
                 let preview = Rect::from_center_size(pos, hcsr04_size);
                 p.rect_filled(preview, 4.0, Color32::from_rgba_unmultiplied(24, 53, 99, 110));
+                p.rect_stroke(preview, 4.0, Stroke::new(2.0_f32, crate::ui_kit::ACCENT), StrokeKind::Inside);
+            }
+        }
+        if self.palette_drag_vom {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if ui.input(|i| i.pointer.secondary_clicked() || i.key_pressed(egui::Key::Escape)) {
+                self.palette_drag_vom = false;
+                palette_dropped = true;
+            } else if !ui.input(|i| i.pointer.primary_down()) {
+                self.palette_drag_vom = false;
+                palette_dropped = true;
+                if let Some(pos) = drag_ptr.filter(|pt| bench_rect.contains(*pt)) {
+                    if self.voms.len() < 8 {
+                        let off = (pos - vom_size * 0.5 - Pos2::new(o.x, board_top)) / scale;
+                        self.voms.push((off, true, 0));
+                        self.status = format!("Đã đặt VOM #{}.", self.voms.len());
+                    }
+                }
+            } else if let Some(pos) = drag_ptr.filter(|pt| bench_rect.contains(*pt)) {
+                let preview = Rect::from_center_size(pos, vom_size);
+                p.rect_filled(preview, 4.0, Color32::from_rgba_unmultiplied(34, 37, 43, 120));
                 p.rect_stroke(preview, 4.0, Stroke::new(2.0_f32, crate::ui_kit::ACCENT), StrokeKind::Inside);
             }
         }
@@ -7660,7 +8573,7 @@ impl Bb {
         let any_dragged = resp.dragged() || (self.sandbox && bench_resp.dragged());
         let any_drag_stopped = resp.drag_stopped() || (self.sandbox && bench_resp.drag_stopped());
         let shift_down = ui.input(|i| i.modifiers.shift);
-        if any_drag_started && shift_down && !self.paste_preview && self.palette_drag.is_none() && self.palette_drag_fpga.is_none() && !self.palette_drag_bb && self.palette_drag_uno.is_none() && !self.palette_drag_l298n && !self.palette_drag_motor && !self.palette_drag_servo && !self.palette_drag_hcsr04 && !self.palette_drag_scope && !self.palette_drag_supply && !self.palette_drag_gen && !over_uno_control && !over_kit_control && !over_scope_control && !over_button {
+        if any_drag_started && shift_down && !self.paste_preview && self.palette_drag.is_none() && self.palette_drag_fpga.is_none() && !self.palette_drag_bb && self.palette_drag_uno.is_none() && !self.palette_drag_l298n && !self.palette_drag_motor && !self.palette_drag_servo && !self.palette_drag_hcsr04 && !self.palette_drag_vom && !self.palette_drag_scope && !self.palette_drag_supply && !self.palette_drag_gen && !over_uno_control && !over_kit_control && !over_scope_control && !over_button {
             if let Some(p0) = press_pos.or(canvas_hover_pos) {
                 self.box_select = Some((p0, p0));
             }
@@ -7714,6 +8627,9 @@ impl Bb {
                     for &(hi, hr, _) in &hcsr04_rects {
                         if hr.intersects(sel_rect) { self.multi_selected_hcsr04s.push(hi); }
                     }
+                    for &(vi, vr, _, _) in &vom_rects {
+                        if vr.intersects(sel_rect) { self.multi_selected_voms.push(vi); }
+                    }
                     for &(si, sr) in &scope_rects {
                         if sr.intersects(sel_rect) { self.multi_selected_scopes.push(si); }
                     }
@@ -7733,6 +8649,7 @@ impl Bb {
                     + self.multi_selected_motors.len()
                     + self.multi_selected_servos.len()
                     + self.multi_selected_hcsr04s.len()
+                    + self.multi_selected_voms.len()
                     + self.multi_selected_scopes.len()
                     + self.multi_selected_supplies.len()
                     + self.multi_selected_gens.len();
@@ -7746,6 +8663,7 @@ impl Bb {
                     if let Some(&mi) = self.multi_selected_motors.first() { self.sel_motor = Some(mi); }
                     if let Some(&si) = self.multi_selected_servos.first() { self.sel_servo = Some(si); }
                     if let Some(&hi) = self.multi_selected_hcsr04s.first() { self.sel_hcsr04 = Some(hi); }
+                    if let Some(&vi) = self.multi_selected_voms.first() { self.sel_vom = Some(vi); }
                     if let Some(&si) = self.multi_selected_scopes.first() { self.sel_scope = Some(si); }
                     if let Some(&si) = self.multi_selected_supplies.first() { self.sel_supply_bench = Some(si); }
                     if let Some(&gi) = self.multi_selected_gens.first() { self.sel_gen_bench = Some(gi); }
@@ -7827,6 +8745,7 @@ impl Bb {
                             self.sel_motor = Some(mi);
                             self.sel_servo = None;
                             self.sel_hcsr04 = None;
+        self.sel_vom = None;
                             self.sel_scope = None;
                             self.sel_l298n = None;
                             self.sel_uno = None;
@@ -7837,6 +8756,7 @@ impl Bb {
                             self.drag_servo = Some(si);
                             self.sel_servo = Some(si);
                             self.sel_hcsr04 = None;
+        self.sel_vom = None;
                             self.sel_motor = None;
                             self.sel_scope = None;
                             self.sel_l298n = None;
@@ -7847,6 +8767,19 @@ impl Bb {
                         } else if let Some(&(hi, _, _)) = hcsr04_rects.iter().rev().find(|(_, r, _)| r.contains(pt)) {
                             self.drag_hcsr04 = Some(hi);
                             self.sel_hcsr04 = Some(hi);
+                            self.sel_vom = None;
+                            self.sel_servo = None;
+                            self.sel_motor = None;
+                            self.sel_scope = None;
+                            self.sel_l298n = None;
+                            self.sel_uno = None;
+                            self.sel_kit = None;
+                            self.sel_board = None;
+                            self.selected = None;
+                        } else if let Some(&(vi, _, _, _)) = vom_rects.iter().rev().find(|(_, r, _, _)| r.contains(pt)) {
+                            self.drag_vom = Some(vi);
+                            self.sel_vom = Some(vi);
+                            self.sel_hcsr04 = None;
                             self.sel_servo = None;
                             self.sel_motor = None;
                             self.sel_scope = None;
@@ -8075,6 +9008,13 @@ impl Bb {
                     if let Some((off, _)) = self.hcsr04s.get_mut(hi) { *off += delta / scale; }
                 }
                 if any_drag_stopped || !ui.input(|i| i.pointer.primary_down()) { self.drag_hcsr04 = None; }
+            } else if let Some(vi) = self.drag_vom {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                let delta = if bench_resp.dragged() { bench_resp.drag_delta() } else { resp.drag_delta() };
+                if scale > 0.0 {
+                    if let Some((off, _, _)) = self.voms.get_mut(vi) { *off += delta / scale; }
+                }
+                if any_drag_stopped || !ui.input(|i| i.pointer.primary_down()) { self.drag_vom = None; }
             } else if let Some(si) = self.drag_scope {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 let delta = if bench_resp.dragged() { bench_resp.drag_delta() } else { resp.drag_delta() };
@@ -8096,7 +9036,7 @@ impl Bb {
                     if let Some(gb) = self.gens_bench.get_mut(gi) { gb.offset += delta / scale; }
                 }
                 if any_drag_stopped || !ui.input(|i| i.pointer.primary_down()) { self.drag_gen_bench = None; }
-            } else if self.sandbox && any_dragged && self.palette_drag.is_none() && self.palette_drag_fpga.is_none() && !self.palette_drag_bb && self.palette_drag_uno.is_none() && !self.palette_drag_l298n && !self.palette_drag_motor && !self.palette_drag_servo && !self.palette_drag_hcsr04 && !self.palette_drag_scope && !self.palette_drag_supply && !self.palette_drag_gen && hover.is_none() && !over_kit_control && !over_uno_control && !over_scope_control && !over_button {
+            } else if self.sandbox && any_dragged && self.palette_drag.is_none() && self.palette_drag_fpga.is_none() && !self.palette_drag_bb && self.palette_drag_uno.is_none() && !self.palette_drag_l298n && !self.palette_drag_motor && !self.palette_drag_servo && !self.palette_drag_hcsr04 && !self.palette_drag_vom && !self.palette_drag_scope && !self.palette_drag_supply && !self.palette_drag_gen && hover.is_none() && !over_kit_control && !over_uno_control && !over_scope_control && !over_button {
                 let delta = if resp.dragged() { resp.drag_delta() } else { bench_resp.drag_delta() };
                 self.board_offset += delta;
             }
@@ -8232,6 +9172,9 @@ impl Bb {
         } else if delete_key && self.selected.is_none() && self.sel_hcsr04.is_some() {
             if let Some(hi) = self.sel_hcsr04 { self.delete_hcsr04(hi); }
             ui.ctx().request_repaint();
+        } else if delete_key && self.selected.is_none() && self.sel_vom.is_some() {
+            if let Some(vi) = self.sel_vom { self.delete_vom(vi); }
+            ui.ctx().request_repaint();
         } else if delete_key && self.selected.is_none() && self.sel_scope.is_some() {
             if let Some(si) = self.sel_scope { self.delete_scope(si); }
             ui.ctx().request_repaint();
@@ -8268,6 +9211,8 @@ impl Bb {
                         self.delete_servo(si);
                     } else if let Some(hi) = canvas_hover_pos.and_then(|pt| hcsr04_rects.iter().rev().find(|(_, r, _)| r.contains(pt)).map(|(i, _, _)| *i)) {
                         self.delete_hcsr04(hi);
+                    } else if let Some(vi) = canvas_hover_pos.and_then(|pt| vom_rects.iter().rev().find(|(_, r, _, _)| r.contains(pt)).map(|(i, _, _, _)| *i)) {
+                        self.delete_vom(vi);
                     } else if let Some(si) = canvas_hover_pos.and_then(|pt| scope_rects.iter().rev().find(|(_, r)| r.contains(pt)).map(|(i, _)| *i)) {
                         self.delete_scope(si);
                     } else if let Some(si) = canvas_hover_pos.and_then(|pt| supply_bench_rects.iter().rev().find(|(_, r)| r.contains(pt)).map(|(i, _)| *i)) {
@@ -8307,6 +9252,7 @@ impl Bb {
             self.sel_motor = None;
             self.sel_servo = None;
             self.sel_hcsr04 = None;
+        self.sel_vom = None;
             self.sel_scope = None;
             self.sel_supply_bench = None;
             self.sel_gen_bench = None;
@@ -8386,6 +9332,8 @@ impl Bb {
                                     toggle(&mut self.multi_selected_servos, &mut self.sel_servo, si);
                                 } else if let Some(&(hi, _, _)) = hcsr04_rects.iter().rev().find(|(_, r, _)| r.contains(pt)) {
                                     toggle(&mut self.multi_selected_hcsr04s, &mut self.sel_hcsr04, hi);
+                                } else if let Some(&(vi, _, _, _)) = vom_rects.iter().rev().find(|(_, r, _, _)| r.contains(pt)) {
+                                    toggle(&mut self.multi_selected_voms, &mut self.sel_vom, vi);
                                 } else if let Some(&(si, _)) = scope_rects.iter().rev().find(|(_, r)| r.contains(pt)) {
                                     toggle(&mut self.multi_selected_scopes, &mut self.sel_scope, si);
                                 } else if let Some(&(si, _)) = supply_bench_rects.iter().rev().find(|(_, r)| r.contains(pt)) {
@@ -8451,6 +9399,10 @@ impl Bb {
                                     self.sel_servo = Some(si);
                                 } else if let Some(&(hi, _, _)) = hcsr04_rects.iter().rev().find(|(_, r, _)| r.contains(pt)) {
                                     self.sel_hcsr04 = Some(hi);
+                                } else if !over_scope_control && vom_rects.iter().rev().any(|(_, r, _, _)| r.contains(pt)) {
+                                    if let Some(&(vi, _, _, _)) = vom_rects.iter().rev().find(|(_, r, _, _)| r.contains(pt)) {
+                                        self.sel_vom = Some(vi);
+                                    }
                                 } else if !over_scope_control && scope_rects.iter().rev().any(|(_, r)| r.contains(pt)) {
                                     if let Some(&(si, _)) = scope_rects.iter().rev().find(|(_, r)| r.contains(pt)) {
                                         self.sel_scope = Some(si);
@@ -8985,6 +9937,8 @@ impl Bb {
                         self.sim_elapsed = 0.0;
                         self.last_sim_elapsed = 0.0;
                         self.tool = Tool::Select;
+                        self.dirty_sol = true;
+                        self.refresh();
                         for ki in 0..((self.board.de2 as usize) + self.extra_fpga.len()) {
                             let ctx = ui.ctx().clone();
                             self.load_sandbox_fpga_idx(&ctx, ki);
@@ -8993,7 +9947,6 @@ impl Bb {
                             self.load_sandbox_uno();
                         }
                         self.run = self.board.parts.iter().any(|p| matches!(p, Placed::Generator { on: true, .. }));
-                        self.dirty_sol = true;
                         self.status = "Đang chạy mô phỏng.".into();
                     } else {
                         self.run = false;
@@ -9064,7 +10017,21 @@ impl Bb {
             });
         });
 
-        let has_opts = matches!(self.tool, Tool::Resistor | Tool::CapNonPol | Tool::CapPol | Tool::Led | Tool::Zener | Tool::Generator | Tool::Probe | Tool::Dip)
+        let has_opts = matches!(
+            self.tool,
+            Tool::Resistor
+                | Tool::CapNonPol
+                | Tool::CapPol
+                | Tool::Led
+                | Tool::Zener
+                | Tool::Generator
+                | Tool::Probe
+                | Tool::Dip
+                | Tool::Lcd
+                | Tool::LcdI2c
+                | Tool::Lcd2004
+                | Tool::Lcd2004I2c
+        )
             || !self.status.is_empty()
             || !self.err.is_empty();
         if has_opts {
@@ -9095,6 +10062,12 @@ impl Bb {
                         crate::ui_kit::muted(ui, "Màu LED:");
                         for (c, n) in [(LedColor::Red, "Đỏ"), (LedColor::Green, "Xanh lá"), (LedColor::Yellow, "Vàng"), (LedColor::Blue, "Xanh dương")] {
                             ui.selectable_value(&mut self.led_color, c, n);
+                        }
+                    }
+                    Tool::Lcd | Tool::LcdI2c | Tool::Lcd2004 | Tool::Lcd2004I2c => {
+                        crate::ui_kit::muted(ui, "Màu LCD:");
+                        for (c, n) in [(LcdColor::Green, "Xanh lá"), (LcdColor::Blue, "Xanh dương")] {
+                            ui.selectable_value(&mut self.lcd_color, c, n);
                         }
                     }
                     Tool::Zener => {
@@ -9175,6 +10148,7 @@ impl Bb {
             Motor,
             Servo,
             Hcsr04,
+            Vom,
             Scope,
             SupplyBench,
             GenBench,
@@ -9200,7 +10174,12 @@ impl Bb {
             Item { cat: 1, tool: Tool::Pot, special: SpecialCard::None, label: "Biến trở".into(), sub: "Biến trở xoay".into(), ic: None },
             Item { cat: 3, tool: Tool::Dip, special: SpecialCard::None, label: "DIP Switch".into(), sub: "Công tắc gạt".into(), ic: None },
             Item { cat: 3, tool: Tool::SevenSeg, special: SpecialCard::None, label: "LED 7 đoạn".into(), sub: "LED 7 đoạn".into(), ic: None },
-            Item { cat: 3, tool: Tool::Lcd, special: SpecialCard::None, label: "LCD 16×2".into(), sub: "Màn hình LCD".into(), ic: None },
+            Item { cat: 3, tool: Tool::Lcd, special: SpecialCard::None, label: "LCD 16×2".into(), sub: "Màn hình LCD 1602".into(), ic: None },
+            Item { cat: 3, tool: Tool::LcdI2c, special: SpecialCard::None, label: "LCD 16×2 I2C".into(), sub: "LCD 1602 giao tiếp I2C".into(), ic: None },
+            Item { cat: 3, tool: Tool::Lcd2004, special: SpecialCard::None, label: "LCD 20×4".into(), sub: "Màn hình LCD 2004".into(), ic: None },
+            Item { cat: 3, tool: Tool::Lcd2004I2c, special: SpecialCard::None, label: "LCD 20×4 I2C".into(), sub: "LCD 2004 giao tiếp I2C".into(), ic: None },
+            Item { cat: 1, tool: Tool::BjtNpn, special: SpecialCard::None, label: "BD139 (NPN)".into(), sub: "Transistor NPN".into(), ic: None },
+            Item { cat: 1, tool: Tool::BjtPnp, special: SpecialCard::None, label: "BD140 (PNP)".into(), sub: "Transistor PNP".into(), ic: None },
             Item { cat: 1, tool: Tool::Select, special: SpecialCard::Breadboard, label: "Breadboard 830".into(), sub: "Bảng mạch cắm".into(), ic: None },
             Item { cat: 4, tool: Tool::Select, special: SpecialCard::FpgaDe2, label: "Kit FPGA (DE2)".into(), sub: "Kit FPGA".into(), ic: None },
             Item { cat: 4, tool: Tool::Select, special: SpecialCard::FpgaDe10, label: "Kit FPGA (DE10)".into(), sub: "Kit FPGA".into(), ic: None },
@@ -9214,6 +10193,7 @@ impl Bb {
             Item { cat: 4, tool: Tool::Select, special: SpecialCard::SupplyBench, label: "Nguồn DC".into(), sub: "Bộ nguồn DC".into(), ic: None },
             Item { cat: 4, tool: Tool::Select, special: SpecialCard::GenBench, label: "Máy phát xung".into(), sub: "Máy phát xung".into(), ic: None },
             Item { cat: 4, tool: Tool::Select, special: SpecialCard::Scope, label: "Máy hiện sóng".into(), sub: "Máy hiện sóng".into(), ic: None },
+            Item { cat: 4, tool: Tool::Select, special: SpecialCard::Vom, label: "VOM".into(), sub: "Đồng hồ vạn năng".into(), ic: None },
         ];
 
         let mut ic_keys: Vec<String> = self.lib.ics.keys().cloned().collect();
@@ -9257,7 +10237,7 @@ impl Bb {
                             SpecialCard::ArduinoUno => self.board.uno && self.uno_kind == crate::uno_view::ArduinoKind::Uno,
                             SpecialCard::ArduinoNano => self.board.uno && self.uno_kind == crate::uno_view::ArduinoKind::Nano,
                             SpecialCard::ArduinoMega => self.board.uno && self.uno_kind == crate::uno_view::ArduinoKind::Mega,
-                            SpecialCard::L298n | SpecialCard::Motor | SpecialCard::Servo | SpecialCard::Hcsr04 | SpecialCard::Scope | SpecialCard::SupplyBench | SpecialCard::GenBench => false,
+                            SpecialCard::L298n | SpecialCard::Motor | SpecialCard::Servo | SpecialCard::Hcsr04 | SpecialCard::Vom | SpecialCard::Scope | SpecialCard::SupplyBench | SpecialCard::GenBench => false,
                             SpecialCard::Breadboard => false,
                             SpecialCard::None => self.tool == it.tool && it.ic.as_ref().is_none_or(|k| &self.ic_kind == k),
                         };
@@ -9294,6 +10274,7 @@ impl Bb {
                             SpecialCard::Motor => 8,
                             SpecialCard::Servo => 12,
                             SpecialCard::Hcsr04 => 13,
+                            SpecialCard::Vom => 14,
                             SpecialCard::Scope => 9,
                             SpecialCard::SupplyBench => 10,
                             SpecialCard::GenBench => 11,
@@ -9404,6 +10385,14 @@ impl Bb {
                                     self.status = format!("Đã đặt Cảm biến HC-SR04 #{}.", self.hcsr04s.len());
                                 }
                             }
+                            SpecialCard::Vom => {
+                                if resp.drag_started() { self.palette_drag_vom = true; }
+                                if resp.clicked() && self.voms.len() < 8 {
+                                    let k = self.voms.len() as f32;
+                                    self.voms.push((Vec2::new(560.0 + k * 24.0, 260.0), true, 0));
+                                    self.status = format!("Đã đặt VOM #{}.", self.voms.len());
+                                }
+                            }
                             SpecialCard::Scope => {
                                 if resp.drag_started() { self.palette_drag_scope = true; }
                                 if resp.clicked() && self.scopes.len() < 8 {
@@ -9435,6 +10424,11 @@ impl Bb {
                                 let apply = |bb: &mut Bb| {
                                     bb.tool = it.tool;
                                     bb.pending = None;
+                                    if matches!(it.tool, Tool::Lcd | Tool::Lcd2004) {
+                                        bb.lcd_color = LcdColor::Green;
+                                    } else if matches!(it.tool, Tool::LcdI2c | Tool::Lcd2004I2c) {
+                                        bb.lcd_color = LcdColor::Blue;
+                                    }
                                     if let Some(ic) = &it.ic {
                                         bb.ic_kind = ic.clone();
                                     }
@@ -9657,6 +10651,23 @@ impl Bb {
                 }
                 return;
             }
+            14 => {
+                // VOM (Đồng hồ vạn năng True RMS)
+                let r = Rect::from_center_size(c, Vec2::new(24.0, 36.0));
+                p.rect_filled(r, 3.0, Color32::from_rgb(0xe2, 0xa4, 0x1e));
+                p.rect_stroke(r, 3.0, Stroke::new(1.0_f32, Color32::from_rgb(0x9c, 0x6d, 0x0b)), StrokeKind::Inside);
+                let face = r.shrink(2.0);
+                p.rect_filled(face, 2.0, Color32::from_rgb(0x22, 0x25, 0x2b));
+                let lcd = Rect::from_min_size(r.min + Vec2::new(4.0, 4.5), Vec2::new(16.0, 10.0));
+                p.rect_filled(lcd, 1.5, Color32::from_rgb(0xc2, 0xd1, 0xb8));
+                p.rect_filled(Rect::from_min_size(r.min + Vec2::new(4.0, 16.5), Vec2::new(7.5, 3.2)), 1.0, Color32::from_rgb(0x2e, 0x76, 0xd4));
+                p.rect_filled(Rect::from_center_size(r.min + Vec2::new(12.0, 23.0), Vec2::new(5.5, 4.2)), 1.2, Color32::from_rgb(0xc8, 0x2e, 0x24));
+                for (dx, col) in [(-5.5_f32, Color32::from_rgb(0xd4, 0x36, 0x2c)), (0.0_f32, Color32::from_rgb(0xd8, 0xdc, 0xe2)), (5.5_f32, Color32::from_rgb(0xd4, 0x36, 0x2c))] {
+                    p.circle_filled(Pos2::new(c.x + dx, r.bottom() - 4.5), 2.0, col);
+                    p.circle_filled(Pos2::new(c.x + dx, r.bottom() - 4.5), 0.9, Color32::from_rgb(0x16, 0x18, 0x1c));
+                }
+                return;
+            }
             _ => {}
         }
 
@@ -9817,6 +10828,61 @@ impl Bb {
                 for i in 0..8 {
                     p.circle_filled(Pos2::new(r.left() + 6.0 + i as f32 * 4.0, r.top() + 2.2), 0.9, Color32::from_rgb(208, 194, 134));
                 }
+            }
+            Tool::LcdI2c => {
+                let r = Rect::from_center_size(c, Vec2::new(40.0, 22.0));
+                p.rect_filled(r, 2.5, Color32::from_rgb(92, 148, 96));
+                p.rect_stroke(r, 2.5, Stroke::new(1.0_f32, Color32::from_rgb(62, 108, 66)), StrokeKind::Inside);
+                let bezel = Rect::from_center_size(c + Vec2::new(1.5, 1.0), Vec2::new(31.0, 13.5));
+                p.rect_filled(bezel, 1.5, Color32::from_rgb(42, 46, 50));
+                p.rect_filled(bezel.shrink(2.0), 1.0, Color32::from_rgb(32, 95, 178));
+                for i in 0..4 {
+                    let py = r.top() + 5.5 + i as f32 * 3.5;
+                    p.line_segment([Pos2::new(r.left() - 3.0, py), Pos2::new(r.left() + 1.0, py)], Stroke::new(1.4_f32, Color32::from_rgb(205, 210, 215)));
+                }
+            }
+            Tool::Lcd2004 => {
+                let r = Rect::from_center_size(c, Vec2::new(44.0, 28.0));
+                p.rect_filled(r, 2.5, Color32::from_rgb(92, 148, 96));
+                p.rect_stroke(r, 2.5, Stroke::new(1.0_f32, Color32::from_rgb(62, 108, 66)), StrokeKind::Inside);
+                let bezel = Rect::from_center_size(c + Vec2::new(0.0, 1.5), Vec2::new(37.0, 19.5));
+                p.rect_filled(bezel, 1.5, Color32::from_rgb(42, 46, 50));
+                let scr = bezel.shrink(2.0);
+                p.rect_filled(scr, 1.0, Color32::from_rgb(122, 174, 58));
+                for row in 0..4 {
+                    let ry = scr.top() + 2.4 + row as f32 * 3.6;
+                    p.line_segment([Pos2::new(scr.left() + 2.5, ry), Pos2::new(scr.right() - 2.5, ry)], Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(36, 72, 22, 150)));
+                }
+                for i in 0..8 {
+                    p.circle_filled(Pos2::new(r.left() + 8.0 + i as f32 * 4.0, r.top() + 2.2), 0.9, Color32::from_rgb(208, 194, 134));
+                }
+            }
+            Tool::Lcd2004I2c => {
+                let r = Rect::from_center_size(c, Vec2::new(44.0, 28.0));
+                p.rect_filled(r, 2.5, Color32::from_rgb(92, 148, 96));
+                p.rect_stroke(r, 2.5, Stroke::new(1.0_f32, Color32::from_rgb(62, 108, 66)), StrokeKind::Inside);
+                let bezel = Rect::from_center_size(c + Vec2::new(1.5, 1.0), Vec2::new(35.0, 19.5));
+                p.rect_filled(bezel, 1.5, Color32::from_rgb(42, 46, 50));
+                let scr = bezel.shrink(2.0);
+                p.rect_filled(scr, 1.0, Color32::from_rgb(32, 95, 178));
+                for row in 0..4 {
+                    let ry = scr.top() + 2.4 + row as f32 * 3.6;
+                    p.line_segment([Pos2::new(scr.left() + 2.5, ry), Pos2::new(scr.right() - 2.5, ry)], Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(190, 224, 255, 150)));
+                }
+                for i in 0..4 {
+                    let py = r.top() + 8.5 + i as f32 * 3.5;
+                    p.line_segment([Pos2::new(r.left() - 3.0, py), Pos2::new(r.left() + 1.0, py)], Stroke::new(1.4_f32, Color32::from_rgb(205, 210, 215)));
+                }
+                p.circle_filled(Pos2::new(r.right() - 4.0, r.top() + 2.5), 1.6, Color32::from_rgb(28, 92, 186));
+            }
+            Tool::BjtNpn | Tool::BjtPnp => {
+                let b = Rect::from_center_size(c - Vec2::new(0.0, 2.0), Vec2::new(16.0, 18.0));
+                p.rect_filled(b, 1.5, Color32::from_rgb(38, 40, 44));
+                p.circle_filled(c - Vec2::new(0.0, 6.0), 2.5, Color32::from_rgb(205, 210, 216));
+                for dx in [-4.5, 0.0, 4.5] {
+                    p.line_segment([Pos2::new(c.x + dx, b.bottom()), Pos2::new(c.x + dx, b.bottom() + 6.5)], Stroke::new(1.8_f32, Color32::from_rgb(190, 196, 204)));
+                }
+                p.text(c + Vec2::new(0.0, 1.0), Align2::CENTER_CENTER, if tool == Tool::BjtPnp { "140" } else { "139" }, FontId::monospace(7.5), Color32::from_rgb(222, 226, 232));
             }
             _ => {
                 p.circle_filled(c, 13.0, Color32::from_rgb(36, 44, 58));
@@ -9984,6 +11050,103 @@ impl Bb {
         });
     }
 
+    fn lcd_props_ui(
+        ui: &mut egui::Ui,
+        size: LcdSize,
+        color: &mut LcdColor,
+        i2c: Option<(&mut u8, &mut f64)>,
+        is_free: bool,
+        color_changed: &mut bool,
+        addr_changed: &mut bool,
+        contrast_changed: &mut bool,
+    ) {
+        let base = if i2c.is_some() {
+            format!("{} I2C", size.label())
+        } else {
+            size.label().to_string()
+        };
+        let title = if is_free {
+            format!("{base} (ngoài mạch)")
+        } else {
+            base
+        };
+        ui.label(egui::RichText::new(title).strong());
+
+        ui.horizontal(|ui| {
+            ui.label("Màu màn hình:");
+            for (c, name, dot_c) in [
+                (LcdColor::Green, "Xanh lá", Color32::from_rgb(122, 186, 62)),
+                (LcdColor::Blue, "Xanh dương", Color32::from_rgb(36, 118, 212)),
+            ] {
+                let selected = *color == c;
+                let resp = ui.selectable_label(selected, format!("   {name}"));
+                ui.painter().circle_filled(Pos2::new(resp.rect.left() + 8.0, resp.rect.center().y), 4.0, dot_c);
+                if resp.clicked() && *color != c {
+                    *color = c;
+                    *color_changed = true;
+                }
+            }
+        });
+
+        if let Some((addr, contrast)) = i2c {
+            ui.add_space(4.0);
+            ui.label("Độ sáng tối (chiết áp I2C):");
+            ui.horizontal(|ui| {
+                let mut pct = (*contrast * 100.0).round();
+                if ui
+                    .add(egui::Slider::new(&mut pct, 0.0..=100.0).fixed_decimals(0).suffix("%"))
+                    .changed()
+                {
+                    *contrast = (pct / 100.0).clamp(0.0, 1.0);
+                    *contrast_changed = true;
+                }
+                if ui.small_button("Mặc định").clicked() {
+                    *contrast = default_lcd_i2c_contrast();
+                    *contrast_changed = true;
+                }
+            });
+            let (hint, hint_col) = match orion_core::circuit::i2c_contrast_bucket(*contrast) {
+                0 => ("Quá tối / không thấy chữ", crate::ui_kit::MUTED),
+                1 => ("Chữ mờ", Color32::from_rgb(217, 119, 6)),
+                2 => ("Hiển thị rõ nét", Color32::from_rgb(34, 150, 72)),
+                _ => ("Quá sáng / hiện ô khối", Color32::from_rgb(217, 119, 6)),
+            };
+            ui.colored_label(hint_col, hint);
+
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label("Địa chỉ I2C:");
+                for a in [0x27u8, 0x26, 0x20, 0x3F] {
+                    if ui.selectable_label(*addr == a, format!("0x{a:02X}")).clicked() && *addr != a {
+                        *addr = a;
+                        *addr_changed = true;
+                    }
+                }
+            });
+        }
+    }
+
+    fn sync_lcd_i2c_contrast(&mut self, circuit_idx: Option<usize>, new_contrast: f64) {
+        let Some(ci) = circuit_idx else { return };
+        let clamped = new_contrast.clamp(0.0, 1.0);
+        if let Some(sim) = &mut self.sim {
+            if let Some(Part::LcdI2c { contrast, .. }) = sim.circuit.parts.get_mut(ci) {
+                *contrast = clamped;
+            }
+            if !self.sandbox || self.sim_running {
+                sim.resolve();
+                self.sol = sim.sol.clone();
+            }
+        }
+        if let Some(co) = &mut self.cosim {
+            if let Some(Part::LcdI2c { contrast, .. }) = co.sim.circuit.parts.get_mut(ci) {
+                *contrast = clamped;
+            }
+            co.sim.resolve();
+        }
+        self.dirty_checks = true;
+    }
+
     fn sandbox_inspector_ui(&mut self, ctx: &egui::Context) {
         let avail = ctx.available_rect();
         let screen = ctx.screen_rect();
@@ -9995,12 +11158,15 @@ impl Bb {
                 if let Some(fp_idx) = self.board.free_parts.iter().position(|f| f.id == fid) {
                     let mut delete_it = false;
                     let mut changed = false;
-                    let diode_info = self
+                    let mut lcd_color_changed = false;
+                    let mut lcd_contrast_update: Option<f64> = None;
+                    let cidx = self
                         .built
                         .as_ref()
                         .and_then(|b| b.free_map.get(&fid))
                         .and_then(|idxs| idxs.first())
-                        .and_then(|&ci| self.sol.diode.get(&ci).copied());
+                        .copied();
+                    let diode_info = cidx.and_then(|ci| self.sol.diode.get(&ci).copied());
                     egui::Window::new("Thuộc tính linh kiện")
                         .collapsible(false)
                         .resizable(false)
@@ -10088,8 +11254,38 @@ impl Bb {
                                     ui.label(egui::RichText::new("LED 7 đoạn (ngoài mạch)").strong());
                                     Self::seven_seg_props_ui(ui, color, common_anode, &mut changed);
                                 }
-                                FreePartKind::Lcd => {
-                                    ui.label(egui::RichText::new("LCD 16×2 (ngoài mạch)").strong());
+                                FreePartKind::Lcd { size, color } => {
+                                    Self::lcd_props_ui(
+                                        ui,
+                                        *size,
+                                        color,
+                                        None,
+                                        true,
+                                        &mut lcd_color_changed,
+                                        &mut changed,
+                                        &mut false,
+                                    );
+                                }
+                                FreePartKind::LcdI2c { addr, size, color, contrast } => {
+                                    let mut contrast_changed = false;
+                                    Self::lcd_props_ui(
+                                        ui,
+                                        *size,
+                                        color,
+                                        Some((addr, contrast)),
+                                        true,
+                                        &mut lcd_color_changed,
+                                        &mut changed,
+                                        &mut contrast_changed,
+                                    );
+                                    if contrast_changed {
+                                        lcd_contrast_update = Some(*contrast);
+                                    }
+                                }
+                                FreePartKind::Bjt { pnp } => {
+                                    let title = if *pnp { "BD140 · Transistor PNP (ngoài mạch)" } else { "BD139 · Transistor NPN (ngoài mạch)" };
+                                    ui.label(egui::RichText::new(title).strong());
+                                    ui.label("Chân (trái → phải): 1=E, 2=C, 3=B");
                                 }
                             }
                             ui.add_space(6.0);
@@ -10097,6 +11293,10 @@ impl Bb {
                                 delete_it = true;
                             }
                         });
+                    if let Some(new_c) = lcd_contrast_update {
+                        self.sync_lcd_i2c_contrast(cidx, new_c);
+                    }
+                    let _ = lcd_color_changed;
                     if changed {
                         self.dirty_sol = true;
                         self.dirty_checks = true;
@@ -10137,6 +11337,7 @@ impl Bb {
             if let Some(hi) = self.sel_hcsr04 {
                 if hi >= self.hcsr04s.len() {
                     self.sel_hcsr04 = None;
+        self.sel_vom = None;
                     return;
                 }
                 let mut delete_it = false;
@@ -10381,18 +11582,16 @@ impl Bb {
         }
         let mut delete_it = false;
         let mut changed = false;
-        let diode_info = self
+        let mut lcd_color_changed = false;
+        let mut lcd_contrast_update: Option<f64> = None;
+        let cidx = self
             .built
             .as_ref()
             .and_then(|b| b.part_map.get(idx))
             .and_then(|idxs| idxs.first())
-            .and_then(|&ci| self.sol.diode.get(&ci).copied());
-        let cap_info = self
-            .built
-            .as_ref()
-            .and_then(|b| b.part_map.get(idx))
-            .and_then(|idxs| idxs.first())
-            .and_then(|&ci| self.sol.cap.get(&ci).copied());
+            .copied();
+        let diode_info = cidx.and_then(|ci| self.sol.diode.get(&ci).copied());
+        let cap_info = cidx.and_then(|ci| self.sol.cap.get(&ci).copied());
         egui::Window::new("Thuộc tính linh kiện")
             .collapsible(false)
             .resizable(false)
@@ -10583,6 +11782,34 @@ impl Bb {
                         ui.label(egui::RichText::new("LED 7 đoạn").strong());
                         Self::seven_seg_props_ui(ui, color, common_anode, &mut changed);
                     }
+                    Placed::Lcd { size, color, .. } => {
+                        Self::lcd_props_ui(
+                            ui,
+                            *size,
+                            color,
+                            None,
+                            false,
+                            &mut lcd_color_changed,
+                            &mut changed,
+                            &mut false,
+                        );
+                    }
+                    Placed::LcdI2c { addr, size, color, contrast, .. } => {
+                        let mut contrast_changed = false;
+                        Self::lcd_props_ui(
+                            ui,
+                            *size,
+                            color,
+                            Some((addr, contrast)),
+                            false,
+                            &mut lcd_color_changed,
+                            &mut changed,
+                            &mut contrast_changed,
+                        );
+                        if contrast_changed {
+                            lcd_contrast_update = Some(*contrast);
+                        }
+                    }
                     other => {
                         ui.label(format!("{other:?}").chars().take(40).collect::<String>());
                     }
@@ -10592,6 +11819,10 @@ impl Bb {
                     delete_it = true;
                 }
             });
+        if let Some(new_c) = lcd_contrast_update {
+            self.sync_lcd_i2c_contrast(cidx, new_c);
+        }
+        let _ = lcd_color_changed;
         if changed {
             self.dirty_sol = true;
             self.dirty_checks = true;
@@ -11019,6 +12250,252 @@ impl Bb {
     fn fmt_volt_div(v: f32) -> String {
         if v >= 1.0 { format!("{v:.1}V") }
         else { format!("{:.0}mV", v * 1000.0) }
+    }
+
+    fn format_vom_volts(val: f64) -> (bool, String, &'static str, f32) {
+        let neg = val < -1e-4;
+        let av = val.abs();
+        if av < 0.0005 {
+            (false, "0.000".into(), "V", 0.0)
+        } else if av < 0.4 {
+            let mv = av * 1000.0;
+            let digits = if mv < 10.0 {
+                format!("{mv:.2}")
+            } else {
+                format!("{mv:.1}")
+            };
+            (neg, digits, "mV", (mv / 400.0).clamp(0.0, 1.0) as f32)
+        } else if av < 4.0 {
+            (neg, format!("{av:.3}"), "V", (av / 4.0).clamp(0.0, 1.0) as f32)
+        } else if av < 40.0 {
+            (neg, format!("{av:.2}"), "V", (av / 40.0).clamp(0.0, 1.0) as f32)
+        } else if av <= 600.0 {
+            (neg, format!("{av:.1}"), "V", (av / 600.0).clamp(0.0, 1.0) as f32)
+        } else {
+            (false, "OL".into(), "V", 1.0)
+        }
+    }
+
+    fn format_vom_amps(val: f64) -> (bool, String, &'static str, f32) {
+        let neg = val < -1e-7;
+        let ai = val.abs();
+        if ai < 1e-6 {
+            (false, "0.00".into(), "mA", 0.0)
+        } else if ai < 0.0004 {
+            let ua = ai * 1_000_000.0;
+            (neg, format!("{ua:.1}"), "µA", (ua / 400.0).clamp(0.0, 1.0) as f32)
+        } else if ai < 0.04 {
+            let ma = ai * 1000.0;
+            (neg, format!("{ma:.2}"), "mA", (ma / 40.0).clamp(0.0, 1.0) as f32)
+        } else if ai < 0.4 {
+            let ma = ai * 1000.0;
+            (neg, format!("{ma:.1}"), "mA", (ma / 400.0).clamp(0.0, 1.0) as f32)
+        } else if ai <= 10.0 {
+            (neg, format!("{ai:.3}"), "A", (ai / 10.0).clamp(0.0, 1.0) as f32)
+        } else if ai <= 100.0 {
+            (neg, format!("{ai:.2}"), "A", 1.0)
+        } else {
+            (false, "OL".into(), "A", 1.0)
+        }
+    }
+
+    fn format_vom_ohms(ohms: Option<f64>) -> (String, &'static str, f32) {
+        let Some(r) = ohms else {
+            return ("OL".into(), "Ω", 0.0);
+        };
+        if r < 400.0 {
+            (format!("{r:.1}"), "Ω", (r / 400.0).clamp(0.0, 1.0) as f32)
+        } else if r < 4_000.0 {
+            let kr = r / 1000.0;
+            (format!("{kr:.3}"), "kΩ", (kr / 4.0).clamp(0.0, 1.0) as f32)
+        } else if r < 40_000.0 {
+            let kr = r / 1000.0;
+            (format!("{kr:.2}"), "kΩ", (kr / 40.0).clamp(0.0, 1.0) as f32)
+        } else if r < 400_000.0 {
+            let kr = r / 1000.0;
+            (format!("{kr:.1}"), "kΩ", (kr / 400.0).clamp(0.0, 1.0) as f32)
+        } else if r < 4_000_000.0 {
+            let mr = r / 1_000_000.0;
+            (format!("{mr:.3}"), "MΩ", (mr / 4.0).clamp(0.0, 1.0) as f32)
+        } else if r <= 40_000_000.0 {
+            let mr = r / 1_000_000.0;
+            (format!("{mr:.2}"), "MΩ", (mr / 40.0).clamp(0.0, 1.0) as f32)
+        } else {
+            ("OL".into(), "MΩ", 1.0)
+        }
+    }
+
+    fn compute_vom_display(&self, vi: usize, pwr: bool, mode: u8) -> crate::mod_view::VomDisplay {
+        use crate::mod_view::{VomActiveMode, VomDisplay};
+        let btn_is_ohm = (mode % 2) == 1;
+        if !pwr {
+            return VomDisplay {
+                powered: false,
+                active_mode: if btn_is_ohm { VomActiveMode::Ohm } else { VomActiveMode::Volt },
+                is_ac: false,
+                is_live_warn: false,
+                negative: false,
+                digits: String::new(),
+                unit: String::new(),
+                bar_frac: 0.0,
+            };
+        }
+
+        let built = self.built.as_ref();
+        let na = built.and_then(|b| b.net_at(Hole::Vom { board: vi as u8, pin: 0 }));
+        let nc = built.and_then(|b| b.net_at(Hole::Vom { board: vi as u8, pin: 1 }));
+        let nv = built.and_then(|b| b.net_at(Hole::Vom { board: vi as u8, pin: 2 }));
+
+        let amp_id = (vi as u16) * 2 + 1;
+        let volt_id = (vi as u16) * 2;
+        let amp_reading = self.sim.as_ref().and_then(|s| s.meter_reading(amp_id));
+        let volt_reading = self.sim.as_ref().and_then(|s| s.meter_reading(volt_id));
+
+        let active_mode = if na.is_some() && nv.is_none() {
+            VomActiveMode::Amp
+        } else if na.is_some() && nv.is_some() {
+            if self.sim_running && amp_reading.is_some_and(|r| r.value.abs() > 1e-5) {
+                VomActiveMode::Amp
+            } else if btn_is_ohm {
+                VomActiveMode::Ohm
+            } else {
+                VomActiveMode::Volt
+            }
+        } else if btn_is_ohm {
+            VomActiveMode::Ohm
+        } else {
+            VomActiveMode::Volt
+        };
+
+        match active_mode {
+            VomActiveMode::Volt => {
+                if self.sim_running {
+                    if let (Some(v_net), Some(c_net)) = (nv, nc) {
+                        let non_float = !self.sol.floating.get(v_net).copied().unwrap_or(true)
+                            && !self.sol.floating.get(c_net).copied().unwrap_or(true);
+                        if non_float {
+                            if let Some(r) = volt_reading {
+                                let (negative, digits, unit, bar_frac) = Self::format_vom_volts(r.value);
+                                return VomDisplay {
+                                    powered: true,
+                                    active_mode,
+                                    is_ac: r.is_ac,
+                                    is_live_warn: false,
+                                    negative,
+                                    digits,
+                                    unit: unit.into(),
+                                    bar_frac,
+                                };
+                            }
+                            let dv = self.sol.v.get(v_net).copied().unwrap_or(0.0)
+                                - self.sol.v.get(c_net).copied().unwrap_or(0.0);
+                            let (negative, digits, unit, bar_frac) = Self::format_vom_volts(dv);
+                            return VomDisplay {
+                                powered: true,
+                                active_mode,
+                                is_ac: false,
+                                is_live_warn: false,
+                                negative,
+                                digits,
+                                unit: unit.into(),
+                                bar_frac,
+                            };
+                        }
+                    }
+                }
+                VomDisplay {
+                    powered: true,
+                    active_mode,
+                    is_ac: false,
+                    is_live_warn: false,
+                    negative: false,
+                    digits: "0.000".into(),
+                    unit: "V".into(),
+                    bar_frac: 0.0,
+                }
+            }
+            VomActiveMode::Amp => {
+                if self.sim_running {
+                    if let (Some(a_net), Some(c_net)) = (na, nc) {
+                        let non_float = !self.sol.floating.get(a_net).copied().unwrap_or(true)
+                            && !self.sol.floating.get(c_net).copied().unwrap_or(true);
+                        if non_float {
+                            if let Some(r) = amp_reading {
+                                let (negative, digits, unit, bar_frac) = Self::format_vom_amps(r.value);
+                                return VomDisplay {
+                                    powered: true,
+                                    active_mode,
+                                    is_ac: r.is_ac,
+                                    is_live_warn: false,
+                                    negative,
+                                    digits,
+                                    unit: unit.into(),
+                                    bar_frac,
+                                };
+                            }
+                        }
+                    }
+                }
+                VomDisplay {
+                    powered: true,
+                    active_mode,
+                    is_ac: false,
+                    is_live_warn: false,
+                    negative: false,
+                    digits: "0.00".into(),
+                    unit: "mA".into(),
+                    bar_frac: 0.0,
+                }
+            }
+            VomActiveMode::Ohm => {
+                if let (Some(b), Some(v_net), Some(c_net)) = (built, nv, nc) {
+                    if self.sim_running && v_net != c_net {
+                        let non_float = !self.sol.floating.get(v_net).copied().unwrap_or(true)
+                            && !self.sol.floating.get(c_net).copied().unwrap_or(true);
+                        if non_float {
+                            let dv = (self.sol.v.get(v_net).copied().unwrap_or(0.0)
+                                - self.sol.v.get(c_net).copied().unwrap_or(0.0))
+                            .abs();
+                            let live = dv > 0.05 || volt_reading.is_some_and(|r| r.total_rms > 0.05);
+                            if live {
+                                return VomDisplay {
+                                    powered: true,
+                                    active_mode,
+                                    is_ac: false,
+                                    is_live_warn: true,
+                                    negative: false,
+                                    digits: "OL".into(),
+                                    unit: "Ω".into(),
+                                    bar_frac: 1.0,
+                                };
+                            }
+                        }
+                    }
+                    let r_eq = b.circuit.measure_resistance(v_net, c_net, &self.vom_input_parts);
+                    let (digits, unit, bar_frac) = Self::format_vom_ohms(r_eq);
+                    return VomDisplay {
+                        powered: true,
+                        active_mode,
+                        is_ac: false,
+                        is_live_warn: false,
+                        negative: false,
+                        digits,
+                        unit: unit.into(),
+                        bar_frac,
+                    };
+                }
+                VomDisplay {
+                    powered: true,
+                    active_mode,
+                    is_ac: false,
+                    is_live_warn: false,
+                    negative: false,
+                    digits: "OL".into(),
+                    unit: "Ω".into(),
+                    bar_frac: 0.0,
+                }
+            }
+        }
     }
 
     fn paint_scope_bench(
@@ -12160,5 +13637,85 @@ mod tests {
         let legacy_json = r#"{"Wire":{"a":{"Main":{"col":1,"row":0}},"b":{"Main":{"col":5,"row":0}},"color":"Green"}}"#;
         let parsed: Placed = serde_json::from_str(legacy_json).unwrap();
         assert!(matches!(parsed, Placed::Wire { bends, .. } if bends.is_empty()));
+    }
+
+    #[test]
+    fn lcd_2004_placement_color_and_i2c_contrast_live_update() {
+        let mut bb = Bb::new();
+        bb.set_sandbox();
+        bb.sim_running = true;
+
+        // Đặt LCD 2004 thường lên breadboard với màu xanh dương
+        bb.lcd_color = LcdColor::Blue;
+        bb.tool = Tool::Lcd2004;
+        bb.click(Hole::Main { col: 0, row: 0 });
+        assert_eq!(bb.board.parts.len(), 1);
+        assert!(matches!(
+            bb.board.parts[0],
+            Placed::Lcd { size: LcdSize::C20x4, color: LcdColor::Blue, .. }
+        ));
+
+        // Đặt LCD 2004 I2C tự do ngoài mạch
+        bb.lcd_color = LcdColor::Green;
+        assert!(bb.drop_free_part(Tool::Lcd2004I2c, Vec2::new(200.0, 200.0)));
+        assert_eq!(bb.board.free_parts.len(), 1);
+        assert!(matches!(
+            bb.board.free_parts[0].kind,
+            FreePartKind::LcdI2c { size: LcdSize::C20x4, color: LcdColor::Green, .. }
+        ));
+
+        // Nối nguồn 5V & GND cho LCD 2004 I2C ngoài mạch và chỉnh độ sáng tối trực tiếp
+        let fid = bb.board.free_parts[0].id;
+        bb.board.add(
+            Placed::Supply {
+                plus: Hole::Rail { rail: 0, idx: 1 },
+                minus: Hole::Rail { rail: 1, idx: 1 },
+                volts: 5.0,
+                on: true,
+            },
+            &bb.lib,
+        ).unwrap();
+        bb.board.add(
+            Placed::Wire {
+                a: Hole::Rail { rail: 1, idx: 0 },
+                b: Hole::Free { id: fid, pin: 0 },
+                color: WireColor::Black,
+                bends: vec![],
+            },
+            &bb.lib,
+        ).unwrap();
+        bb.board.add(
+            Placed::Wire {
+                a: Hole::Rail { rail: 0, idx: 0 },
+                b: Hole::Free { id: fid, pin: 1 },
+                color: WireColor::Red,
+                bends: vec![],
+            },
+            &bb.lib,
+        ).unwrap();
+        bb.dirty_sol = true;
+        bb.refresh();
+
+        let cidx = bb.built.as_ref().unwrap().free_map[&fid][0];
+        if let Some(sim) = &mut bb.sim {
+            let lci = sim.state.lcd_i2c.entry(cidx).or_default();
+            lci.ctl.write(false, 0x38);
+            lci.ctl.write(false, 0x0C);
+            for &b in b"KeepText" {
+                lci.ctl.write(true, b);
+            }
+            sim.resolve();
+            bb.sol = sim.sol.clone();
+        }
+        assert!(bb.sol.lcd[&cidx].all_lines[0].starts_with("KeepText"));
+
+        // Cập nhật độ sáng tối trực tiếp mà không làm mất chữ đang hiển thị
+        bb.sync_lcd_i2c_contrast(Some(cidx), 0.25);
+        assert_eq!(bb.sol.lcd[&cidx].contrast, 1);
+        assert!(bb.sol.lcd[&cidx].all_lines[0].starts_with("KeepText"));
+
+        bb.sync_lcd_i2c_contrast(Some(cidx), 0.95);
+        assert_eq!(bb.sol.lcd[&cidx].contrast, 3);
+        assert!(bb.sol.lcd[&cidx].all_lines[0].starts_with("KeepText"));
     }
 }

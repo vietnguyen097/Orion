@@ -6,7 +6,7 @@
 //!         giải điện áp các net; đọc mức logic ngõ vào của IC theo ngưỡng; tính lại ngõ ra IC }
 //!   cho tới khi ngõ ra IC không đổi. Sau đó xử lý cạnh xung của flip-flop.
 use crate::ic::{Ic, PinKind};
-use crate::ic_behav::{self, BehavState, FamilySpec};
+use crate::ic_behav::{self, BehavState, FamilySpec, I2cPhase};
 use crate::logic::Logic::{self, *};
 use crate::lcd::Hd44780;
 use std::collections::HashMap;
@@ -54,6 +54,57 @@ impl LedColor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum LcdColor {
+    #[default]
+    Green,
+    Blue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum LcdSize {
+    #[default]
+    C16x2,
+    C20x4,
+}
+
+impl LcdSize {
+    pub fn cols(self) -> usize {
+        match self {
+            LcdSize::C16x2 => 16,
+            LcdSize::C20x4 => 20,
+        }
+    }
+
+    pub fn rows(self) -> usize {
+        match self {
+            LcdSize::C16x2 => 2,
+            LcdSize::C20x4 => 4,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LcdSize::C16x2 => "LCD 16×2",
+            LcdSize::C20x4 => "LCD 20×4",
+        }
+    }
+}
+
+/// Quy đổi vị trí biến trở chỉnh tương phản trên module I2C (0.0..=1.0) sang mức 0..=3.
+pub fn i2c_contrast_bucket(pos: f64) -> u8 {
+    let p = pos.clamp(0.0, 1.0);
+    if p < 0.12 {
+        0
+    } else if p < 0.35 {
+        1
+    } else if p <= 0.85 {
+        2
+    } else {
+        3
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Part {
     Ic { ic: Arc<Ic>, pins: Vec<Net>, label: String },
@@ -78,8 +129,12 @@ pub enum Part {
     Driver { net: Net, volts: Option<f64>, r_out: f64 },
     /// Biến trở 3 chân: a-w có điện trở ohms*pos, w-b có ohms*(1-pos).
     Pot { a: Net, w: Net, b: Net, ohms: f64, pos: f64 },
-    /// Module LCD 16x2 (HD44780), 16 chân theo PDF Lab 5 Hình 5.1: 1 VSS, 2 VDD, 3 V0, 4 RS, 5 RW, 6 E, 7-14 D0-D7, 15 A, 16 K.
-    Lcd { pins: Vec<Net>, label: String },
+    /// Module LCD (HD44780), 16 chân theo PDF Lab 5 Hình 5.1: 1 VSS, 2 VDD, 3 V0, 4 RS, 5 RW, 6 E, 7-14 D0-D7, 15 A, 16 K.
+    Lcd { pins: Vec<Net>, size: LcdSize, label: String },
+    /// Module LCD giao tiếp I2C (PCF8574T + HD44780 4-bit), 4 chân: 0=GND, 1=VCC, 2=SDA, 3=SCL.
+    LcdI2c { pins: Vec<Net>, addr: u8, size: LcdSize, contrast: f64, label: String },
+    /// Transistor lưỡng cực BJT (BD139 NPN / BD140 PNP): e=Emitter, c=Collector, b=Base.
+    Bjt { e: Net, c: Net, b: Net, pnp: bool, label: String },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -147,6 +202,23 @@ pub struct CapState {
     pub current: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BjtMode {
+    #[default]
+    Cutoff,
+    Active,
+    Saturation,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BjtState {
+    pub ib: f64,
+    pub ic: f64,
+    pub vbe: f64,
+    pub vce: f64,
+    pub mode: BjtMode,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Solution {
     pub v: Vec<f64>,
@@ -155,6 +227,7 @@ pub struct Solution {
     pub ic: HashMap<usize, IcStatus>,
     pub led: HashMap<usize, LedState>,
     pub diode: HashMap<usize, DiodeState>,
+    pub bjt: HashMap<usize, BjtState>,
     pub cap: HashMap<usize, CapState>,
     pub lcd: HashMap<usize, LcdView>,
     pub warnings: Vec<Warning>,
@@ -164,16 +237,69 @@ pub struct Solution {
 }
 
 /// Hình ảnh LCD tại một thời điểm.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct LcdView {
+    pub size: LcdSize,
     pub lines: [String; 2],
+    pub all_lines: Vec<String>,
+    pub cells: [[u8; 16]; 2],
+    pub grid: Vec<Vec<u8>>,
+    pub cgram: [u8; 64],
+    pub disp_on: bool,
+    pub cursor_on: bool,
     pub cursor: Option<(usize, usize)>,
     pub blink: bool,
     pub powered: bool,
     /// 0 = trắng/không thấy, 1 = mờ, 2 = rõ, 3 = hiện toàn khối đen (V0 quá thấp). Ngưỡng ước lượng (verified=false).
     pub contrast: u8,
+    /// Độ tương phản/sáng tối liên tục (0.0..=1.0) cho hiệu ứng hiển thị mượt mà.
+    pub contrast_level: f32,
     pub backlight: bool,
     pub notes: Vec<String>,
+}
+
+impl Default for LcdView {
+    fn default() -> Self {
+        Self {
+            size: LcdSize::C16x2,
+            lines: Default::default(),
+            all_lines: vec![" ".repeat(16); 2],
+            cells: [[0x20; 16]; 2],
+            grid: vec![vec![0x20; 16]; 2],
+            cgram: [0; 64],
+            disp_on: false,
+            cursor_on: false,
+            cursor: None,
+            blink: false,
+            powered: false,
+            contrast: 0,
+            contrast_level: 0.0,
+            backlight: false,
+            notes: Vec::new(),
+        }
+    }
+}
+
+impl LcdView {
+    /// Trả về ma trận 5x8 cho ô (row, col), hỗ trợ ký tự tự định nghĩa CGRAM (0..15) và ROM HD44780.
+    pub fn cell_bitmap(&self, row: usize, col: usize) -> [u8; 8] {
+        let code = self
+            .grid
+            .get(row)
+            .and_then(|r| r.get(col))
+            .copied()
+            .unwrap_or_else(|| self.cells.get(row).and_then(|r| r.get(col)).copied().unwrap_or(0x20));
+        if code < 16 {
+            let slot = (code & 0x07) as usize;
+            let mut bm = [0u8; 8];
+            for r in 0..8 {
+                bm[r] = self.cgram[slot * 8 + r] & 0x1F;
+            }
+            bm
+        } else {
+            Hd44780::rom_bitmap(code)
+        }
+    }
 }
 
 /// Bộ điều khiển LCD kèm mức E trước đó (để bắt cạnh xuống).
@@ -181,6 +307,40 @@ pub struct LcdView {
 pub struct LcdCtl {
     pub ctl: Hd44780,
     pub prev_e: Option<Logic>,
+}
+
+/// Bộ điều khiển LCD I2C (PCF8574 + HD44780 4-bit).
+#[derive(Debug, Clone)]
+pub struct LcdI2cCtl {
+    pub ctl: Hd44780,
+    pub phase: I2cPhase,
+    pub prev_scl: Logic,
+    pub prev_sda: Logic,
+    pub sda_out_low: bool,
+    pub pcf_out: u8,
+    pub prev_e: bool,
+    pub backlight: bool,
+}
+
+impl Default for LcdI2cCtl {
+    fn default() -> Self {
+        Self {
+            ctl: Hd44780::new(),
+            phase: I2cPhase::Idle,
+            prev_scl: L1,
+            prev_sda: L1,
+            sda_out_low: false,
+            pcf_out: 0xFF,
+            prev_e: false,
+            backlight: true,
+        }
+    }
+}
+
+impl LcdI2cCtl {
+    fn sda_drive_low(&self) -> bool {
+        self.sda_out_low
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -202,6 +362,7 @@ impl Default for DffState {
 pub struct State {
     pub dff: HashMap<(usize, usize), DffState>,
     pub lcd: HashMap<usize, LcdCtl>,
+    pub lcd_i2c: HashMap<usize, LcdI2cCtl>,
     pub behav: HashMap<usize, BehavState>,
     /// Điện áp trên tụ (Va - Vb) từ bước thời gian trước.
     pub cap_v: HashMap<usize, f64>,
@@ -213,6 +374,7 @@ enum Elem {
     Cap { a: Net, b: Net, g: f64, i_eq: f64 },
     Led { a: Net, k: Net, g: f64, vf0: f64, on: bool },
     Diode { a: Net, k: Net, g_fwd: f64, vf: f64, g_rev: f64, vz: Option<f64>, mode: DiodeMode },
+    Bjt { e: Net, c: Net, b: Net, pnp: bool, g_be: f64, v_be_on: f64, beta: f64, g_ce_sat: f64, v_ce_sat: f64, mode: BjtMode },
     Thev { n: Net, g: f64, v: f64 },
     Vcvs { out: Net, inp: Net, inn: Net, g_out: f64, gain: f64, v_mid: f64 },
 }
@@ -274,9 +436,10 @@ impl Circuit {
         let mut converged = false;
         let mut led_on: HashMap<usize, bool> = HashMap::new();
         let mut diode_mode: HashMap<usize, DiodeMode> = HashMap::new();
+        let mut bjt_mode: HashMap<usize, BjtMode> = HashMap::new();
 
         for _iter in 0..80 {
-            let (v, led_i, diode_st) = self.dc(&fixed, &ic_thev, &ic_elems, &mut led_on, &mut diode_mode, dt, &st.cap_v);
+            let (v, led_i, diode_st, bjt_st) = self.dc(&fixed, &ic_thev, &ic_elems, &mut led_on, &mut diode_mode, &mut bjt_mode, dt, &st.cap_v);
             let (level, floating) = self.levels(&v, &fixed, &outs, &ic_thev, dt);
             let mut new_outs: HashMap<(usize, usize), (Logic, bool)> = HashMap::new();
             let mut new_thev: HashMap<(usize, usize), (f64, f64)> = HashMap::new();
@@ -556,6 +719,19 @@ impl Circuit {
                 }
                 ic_status.insert(pi, IcStatus { powered, pins: pin_lv });
             }
+            // LCD I2C: kéo SDA xuống thấp khi đang ACK hoặc xuất bit 0
+            for (pi, p) in self.parts.iter().enumerate() {
+                let Part::LcdI2c { pins, .. } = p else { continue };
+                let (gnd, vcc, sda) = (pins[0], pins[1], pins[2]);
+                let powered = !floating[gnd] && !floating[vcc] && v[vcc] - v[gnd] >= VCC_RUN_MIN;
+                if powered {
+                    if let Some(lci) = st.lcd_i2c.get(&pi) {
+                        if lci.sda_drive_low() {
+                            new_elems.push(Elem::Thev { n: sda, g: 1.0 / 15.0, v: v[gnd] });
+                        }
+                    }
+                }
+            }
             // đã ổn định chưa?
             let elems_changed = new_elems.len() != ic_elems.len() || new_thev != ic_thev;
             let stable = new_outs == outs && !elems_changed;
@@ -623,19 +799,134 @@ impl Circuit {
                     if lc.prev_e == Some(L1) && e == L0 {
                         let (rs, rw) = (level[pins[3]], level[pins[4]]);
                         let bus: Vec<Logic> = (6..14).map(|k| level[pins[k]]).collect();
+                        let hi_known = bus[4..8].iter().all(|b| b.is_known());
+                        let lo_known = bus[0..4].iter().all(|b| b.is_known());
                         if rw == L1 {
                             lc.ctl.notes.retain(|_| true); // đọc: không mô hình hóa dữ liệu đọc (BF luôn 0)
-                        } else if rw == L0 && rs.is_known() && bus.iter().all(|b| b.is_known()) {
-                            let byte = bus.iter().enumerate().fold(0u8, |a, (i, b)| a | ((*b == L1) as u8) << i);
-                            lc.ctl.write(rs == L1, byte);
+                        } else if rw == L0 && rs.is_known() && hi_known && (lo_known || !lc.ctl.dl8 || bus[0..4].iter().all(|b| !b.is_known())) {
+                            if !lc.ctl.dl8 || !lo_known {
+                                let nib = bus[4..8].iter().enumerate().fold(0u8, |a, (i, b)| a | ((*b == L1) as u8) << i);
+                                lc.ctl.write_nibble(rs == L1, nib);
+                            } else {
+                                let byte = bus.iter().enumerate().fold(0u8, |a, (i, b)| a | ((*b == L1) as u8) << i);
+                                lc.ctl.write(rs == L1, byte);
+                            }
                         } else if !lc.ctl.notes.iter().any(|n| n.contains("không xác định")) {
                             lc.ctl.notes.push("Khi E xuống thấp, RS/RW hoặc bus dữ liệu D0-D7 ở mức không xác định (thả nổi?).".into());
                         }
                     }
                     lc.prev_e = Some(e);
                 }
+                // LCD I2C (PCF8574T + HD44780 4-bit): giải mã I2C trên SDA/SCL và cập nhật LCD
+                for (pi, p) in self.parts.iter().enumerate() {
+                    let Part::LcdI2c { pins, addr, .. } = p else { continue };
+                    let (gnd, vcc, sda_net, scl_net) = (pins[0], pins[1], pins[2], pins[3]);
+                    let powered = !floating[gnd] && !floating[vcc] && v[vcc] - v[gnd] >= VCC_RUN_MIN;
+                    let lci = st.lcd_i2c.entry(pi).or_default();
+                    if !powered {
+                        *lci = LcdI2cCtl::default();
+                        continue;
+                    }
+                    let scl = level[scl_net];
+                    let sda = level[sda_net];
+                    let prev_drive = lci.sda_drive_low();
+                    if scl == L1 && lci.prev_scl == L1 && !lci.sda_out_low {
+                        if lci.prev_sda == L1 && sda == L0 {
+                            lci.phase = I2cPhase::Addr { bit: 0, byte: 0 };
+                            lci.sda_out_low = false;
+                        } else if lci.prev_sda == L0 && sda == L1 {
+                            lci.phase = I2cPhase::Idle;
+                            lci.sda_out_low = false;
+                        }
+                    } else if lci.prev_scl == L0 && scl == L1 {
+                        match lci.phase {
+                            I2cPhase::Addr { bit, byte } => {
+                                let nb = (byte << 1) | ((sda == L1) as u8);
+                                if bit == 7 {
+                                    let target = nb >> 1;
+                                    let is_read = (nb & 1) == 1;
+                                    if target == *addr {
+                                        lci.phase = I2cPhase::AckAddr { is_read, acked: false };
+                                    } else {
+                                        lci.phase = I2cPhase::Idle;
+                                    }
+                                } else {
+                                    lci.phase = I2cPhase::Addr { bit: bit + 1, byte: nb };
+                                }
+                            }
+                            I2cPhase::AckAddr { is_read, acked: false } => {
+                                lci.phase = I2cPhase::AckAddr { is_read, acked: true };
+                            }
+                            I2cPhase::RxData { bit, byte } => {
+                                let nb = (byte << 1) | ((sda == L1) as u8);
+                                if bit == 7 {
+                                    lci.pcf_out = nb;
+                                    let rs = (nb & 0x01) != 0;
+                                    let rw = (nb & 0x02) != 0;
+                                    let e = (nb & 0x04) != 0;
+                                    lci.backlight = (nb & 0x08) != 0;
+                                    let nibble = (nb >> 4) & 0x0F;
+                                    if lci.prev_e && !e && !rw {
+                                        lci.ctl.write_nibble(rs, nibble);
+                                    }
+                                    lci.prev_e = e;
+                                    lci.phase = I2cPhase::AckRx { acked: false };
+                                } else {
+                                    lci.phase = I2cPhase::RxData { bit: bit + 1, byte: nb };
+                                }
+                            }
+                            I2cPhase::AckRx { acked: false } => {
+                                lci.phase = I2cPhase::AckRx { acked: true };
+                            }
+                            I2cPhase::AckTx => {
+                                if sda == L0 {
+                                    lci.phase = I2cPhase::TxData { bit: 0, byte: lci.pcf_out };
+                                } else {
+                                    lci.phase = I2cPhase::Idle;
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if lci.prev_scl == L1 && scl == L0 {
+                        match lci.phase {
+                            I2cPhase::AckAddr { acked: false, .. } | I2cPhase::AckRx { acked: false } => {
+                                lci.sda_out_low = true;
+                            }
+                            I2cPhase::AckAddr { is_read, acked: true } => {
+                                lci.phase = if is_read {
+                                    I2cPhase::TxData { bit: 0, byte: lci.pcf_out }
+                                } else {
+                                    I2cPhase::RxData { bit: 0, byte: 0 }
+                                };
+                                lci.sda_out_low = matches!(lci.phase, I2cPhase::TxData { bit, byte } if ((byte >> (7 - bit.min(7))) & 1) == 0);
+                            }
+                            I2cPhase::AckRx { acked: true } => {
+                                lci.phase = I2cPhase::RxData { bit: 0, byte: 0 };
+                                lci.sda_out_low = false;
+                            }
+                            I2cPhase::TxData { bit, byte } => {
+                                if bit == 7 {
+                                    lci.phase = I2cPhase::AckTx;
+                                    lci.sda_out_low = false;
+                                } else {
+                                    let nb = bit + 1;
+                                    lci.phase = I2cPhase::TxData { bit: nb, byte };
+                                    lci.sda_out_low = ((byte >> (7 - nb.min(7))) & 1) == 0;
+                                }
+                            }
+                            _ => {
+                                lci.sda_out_low = false;
+                            }
+                        }
+                    }
+                    lci.prev_scl = scl;
+                    lci.prev_sda = sda;
+                    if lci.sda_drive_low() != prev_drive {
+                        ff_changed = true;
+                    }
+                }
             }
-            sol = Solution { v, level, floating, ic: ic_status, led: HashMap::new(), diode: diode_st, cap: HashMap::new(), lcd: HashMap::new(), warnings: vec![], converged: false, supply_i: HashMap::new() };
+            sol = Solution { v, level, floating, ic: ic_status, led: HashMap::new(), diode: diode_st, bjt: bjt_st, cap: HashMap::new(), lcd: HashMap::new(), warnings: vec![], converged: false, supply_i: HashMap::new() };
             for (&li, &i) in &led_i {
                 let b = if i < 1e-4 { 0.0 } else { (i / 0.010).min(1.0).sqrt() };
                 sol.led.insert(li, LedState { current: i, brightness: b });
@@ -691,6 +982,33 @@ impl Circuit {
                             cur -= i;
                         }
                     }
+                    Part::Bjt { e, c, b, pnp, .. } => {
+                        if let Some(bs) = sol.bjt.get(&qi) {
+                            let (ib, ic) = (bs.ib, bs.ic);
+                            let ie = ib + ic;
+                            if *pnp {
+                                if e == plus {
+                                    cur += ie;
+                                }
+                                if c == plus {
+                                    cur -= ic;
+                                }
+                                if b == plus {
+                                    cur -= ib;
+                                }
+                            } else {
+                                if c == plus {
+                                    cur += ic;
+                                }
+                                if b == plus {
+                                    cur += ib;
+                                }
+                                if e == plus {
+                                    cur -= ie;
+                                }
+                            }
+                        }
+                    }
                     Part::Pot { a, w, b, ohms, pos } => {
                         let ra = (ohms * pos).max(1e-3);
                         let rb = (ohms * (1.0 - pos)).max(1e-3);
@@ -719,15 +1037,66 @@ impl Circuit {
         }
         // hình ảnh LCD
         for (pi, p) in self.parts.iter().enumerate() {
-            let Part::Lcd { pins, .. } = p else { continue };
-            let lc = st.lcd.get(&pi).cloned().unwrap_or_default();
-            let (vss, vdd, v0, a, k) = (pins[0], pins[1], pins[2], pins[14], pins[15]);
-            let powered = !sol.floating[vss] && !sol.floating[vdd] && sol.v[vdd] - sol.v[vss] >= VCC_RUN_MIN;
-            let dv = if sol.floating[v0] { 5.0 } else { sol.v[v0] - sol.v[vss] };
-            // ngưỡng ước lượng cho module 16x2 thông dụng chạy 5 V: V0 ~0,3-1,2 V cho chữ rõ
-            let contrast = if !powered || dv > 2.2 { 0 } else if dv < 0.1 { 3 } else if (0.3..=1.3).contains(&dv) { 2 } else { 1 };
-            let backlight = !sol.floating[a] && !sol.floating[k] && sol.v[a] - sol.v[k] >= 3.0;
-            sol.lcd.insert(pi, LcdView { lines: lc.ctl.lines(), cursor: lc.ctl.cursor_pos().filter(|_| lc.ctl.disp_on && (lc.ctl.cursor_on || lc.ctl.blink)), blink: lc.ctl.blink, powered, contrast, backlight, notes: lc.ctl.notes.clone() });
+            match p {
+                Part::Lcd { pins, size, .. } => {
+                    let lc = st.lcd.get(&pi).cloned().unwrap_or_default();
+                    let (vss, vdd, v0, a, k) = (pins[0], pins[1], pins[2], pins[14], pins[15]);
+                    let powered = !sol.floating[vss] && !sol.floating[vdd] && sol.v[vdd] - sol.v[vss] >= VCC_RUN_MIN;
+                    let dv = if sol.floating[v0] { 5.0 } else { sol.v[v0] - sol.v[vss] };
+                    // ngưỡng ước lượng cho module thông dụng chạy 5 V: V0 ~0,3-1,2 V cho chữ rõ
+                    let contrast = if !powered || dv > 2.2 { 0 } else if dv < 0.1 { 3 } else if (0.3..=1.3).contains(&dv) { 2 } else { 1 };
+                    let contrast_level = if !powered || dv > 2.2 {
+                        0.0
+                    } else {
+                        ((2.2 - dv.clamp(0.0, 2.2)) / 2.2) as f32
+                    };
+                    let backlight = !sol.floating[a] && !sol.floating[k] && sol.v[a] - sol.v[k] >= 3.0;
+                    sol.lcd.insert(pi, LcdView {
+                        size: *size,
+                        lines: lc.ctl.lines(),
+                        all_lines: lc.ctl.lines_grid(size.cols(), size.rows()),
+                        cells: lc.ctl.visible_codes(),
+                        grid: lc.ctl.visible_codes_grid(size.cols(), size.rows()),
+                        cgram: lc.ctl.cgram,
+                        disp_on: lc.ctl.disp_on,
+                        cursor_on: lc.ctl.cursor_on,
+                        cursor: lc.ctl.cursor_pos_grid(size.cols(), size.rows()).filter(|_| lc.ctl.disp_on && (lc.ctl.cursor_on || lc.ctl.blink)),
+                        blink: lc.ctl.blink,
+                        powered,
+                        contrast,
+                        contrast_level,
+                        backlight,
+                        notes: lc.ctl.notes.clone(),
+                    });
+                }
+                Part::LcdI2c { pins, size, contrast: c_pos, .. } => {
+                    let lci = st.lcd_i2c.get(&pi).cloned().unwrap_or_default();
+                    let (gnd, vcc) = (pins[0], pins[1]);
+                    let powered = !sol.floating[gnd] && !sol.floating[vcc] && sol.v[vcc] - sol.v[gnd] >= VCC_RUN_MIN;
+                    let c = c_pos.clamp(0.0, 1.0);
+                    let contrast = if powered { i2c_contrast_bucket(c) } else { 0 };
+                    let contrast_level = if powered { c as f32 } else { 0.0 };
+                    let backlight = powered && lci.backlight;
+                    sol.lcd.insert(pi, LcdView {
+                        size: *size,
+                        lines: lci.ctl.lines(),
+                        all_lines: lci.ctl.lines_grid(size.cols(), size.rows()),
+                        cells: lci.ctl.visible_codes(),
+                        grid: lci.ctl.visible_codes_grid(size.cols(), size.rows()),
+                        cgram: lci.ctl.cgram,
+                        disp_on: lci.ctl.disp_on,
+                        cursor_on: lci.ctl.cursor_on,
+                        cursor: lci.ctl.cursor_pos_grid(size.cols(), size.rows()).filter(|_| lci.ctl.disp_on && (lci.ctl.cursor_on || lci.ctl.blink)),
+                        blink: lci.ctl.blink,
+                        powered,
+                        contrast,
+                        contrast_level,
+                        backlight,
+                        notes: lci.ctl.notes.clone(),
+                    });
+                }
+                _ => {}
+            }
         }
         sol.converged = converged;
         sol.warnings = warnings;
@@ -735,7 +1104,127 @@ impl Circuit {
         sol
     }
 
-    /// Dựng mạng điện trở và giải điện áp mọi net. Trả về (điện áp, dòng từng LED, trạng thái diode).
+    /// Đo điện trở tương đương (Ω) giữa hai net `a` và `b` trên mạng thụ động (R, Switch đóng, Pot, pull-up I2C).
+    /// Trả về `None` nếu hở mạch (`OL`) hoặc vượt ngưỡng 40 MΩ; `ignore_parts` bỏ qua nội trở VOM.
+    pub fn measure_resistance(&self, a: Net, b: Net, ignore_parts: &[usize]) -> Option<f64> {
+        if a >= self.n_nets || b >= self.n_nets {
+            return None;
+        }
+        if a == b {
+            return Some(0.0);
+        }
+        let mut edges: Vec<(Net, Net, f64)> = Vec::new();
+        let mut adj: Vec<Vec<Net>> = vec![Vec::new(); self.n_nets];
+        let mut push_edge = |u: Net, v: Net, g: f64| {
+            if u == v || u >= self.n_nets || v >= self.n_nets || !g.is_finite() || g <= 0.0 {
+                return;
+            }
+            edges.push((u, v, g));
+            adj[u].push(v);
+            adj[v].push(u);
+        };
+        for (idx, p) in self.parts.iter().enumerate() {
+            if ignore_parts.contains(&idx) {
+                continue;
+            }
+            match p {
+                Part::Resistor { a: pa, b: pb, ohms } => {
+                    push_edge(*pa, *pb, 1.0 / ohms.max(1e-6));
+                }
+                Part::Switch { a: pa, b: pb, closed: true } => {
+                    push_edge(*pa, *pb, 1.0 / SWITCH_R);
+                }
+                Part::Pot { a: pa, w, b: pb, ohms, pos } => {
+                    let p = pos.clamp(0.0, 1.0);
+                    push_edge(*pa, *w, 1.0 / (ohms * p).max(1e-3));
+                    push_edge(*w, *pb, 1.0 / (ohms * (1.0 - p)).max(1e-3));
+                }
+                Part::LcdI2c { pins, .. } => {
+                    if pins.len() >= 4 {
+                        push_edge(pins[2], pins[1], 1.0 / 4700.0);
+                        push_edge(pins[3], pins[1], 1.0 / 4700.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // BFS từ `a` để tìm thành phần liên thông chứa `a`
+        let mut visited = vec![false; self.n_nets];
+        let mut queue = std::collections::VecDeque::new();
+        visited[a] = true;
+        queue.push_back(a);
+        while let Some(u) = queue.pop_front() {
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+        if !visited[b] {
+            return None;
+        }
+        // Gán chỉ số ẩn số cho các net thuộc thành phần liên thông, trừ `a` (1.0 V) và `b` (0.0 V)
+        let mut idx_of = vec![usize::MAX; self.n_nets];
+        let mut unk = 0usize;
+        for net in 0..self.n_nets {
+            if visited[net] && net != a && net != b {
+                idx_of[net] = unk;
+                unk += 1;
+            }
+        }
+        let mut v = vec![0.0; self.n_nets];
+        v[a] = 1.0;
+        v[b] = 0.0;
+        if unk > 0 {
+            let mut g_mat = vec![vec![0.0; unk]; unk];
+            let mut rhs = vec![0.0; unk];
+            for &(u, w, c) in &edges {
+                if !visited[u] || !visited[w] {
+                    continue;
+                }
+                for (x, y) in [(u, w), (w, u)] {
+                    let ix = idx_of[x];
+                    if ix == usize::MAX {
+                        continue;
+                    }
+                    g_mat[ix][ix] += c;
+                    let iy = idx_of[y];
+                    if iy != usize::MAX {
+                        g_mat[ix][iy] -= c;
+                    } else if y == a {
+                        rhs[ix] += c;
+                    }
+                }
+            }
+            let x = gauss(g_mat, rhs);
+            for net in 0..self.n_nets {
+                let ix = idx_of[net];
+                if ix != usize::MAX {
+                    v[net] = x[ix];
+                }
+            }
+        }
+        let mut i_out = 0.0;
+        for &(u, w, c) in &edges {
+            if u == a {
+                i_out += c * (1.0 - v[w]);
+            } else if w == a {
+                i_out += c * (1.0 - v[u]);
+            }
+        }
+        if !i_out.is_finite() || i_out <= 1e-12 {
+            return None;
+        }
+        let r_eq = 1.0 / i_out;
+        if r_eq > 40_000_000.0 {
+            None
+        } else {
+            Some(r_eq)
+        }
+    }
+
+    /// Dựng mạng điện trở và giải điện áp mọi net. Trả về (điện áp, dòng từng LED, trạng thái diode, trạng thái BJT).
     fn dc(
         &self,
         fixed: &[Option<f64>],
@@ -743,9 +1232,10 @@ impl Circuit {
         ic_elems: &[Elem],
         led_on: &mut HashMap<usize, bool>,
         diode_mode: &mut HashMap<usize, DiodeMode>,
+        bjt_mode: &mut HashMap<usize, BjtMode>,
         dt: f64,
         cap_v: &HashMap<usize, f64>,
-    ) -> (Vec<f64>, HashMap<usize, f64>, HashMap<usize, DiodeState>) {
+    ) -> (Vec<f64>, HashMap<usize, f64>, HashMap<usize, DiodeState>, HashMap<usize, BjtState>) {
         let n = self.n_nets;
         let mut elems: Vec<(usize, Elem)> = vec![];
         for (i, p) in self.parts.iter().enumerate() {
@@ -776,6 +1266,29 @@ impl Circuit {
                             mode: *diode_mode.get(&i).unwrap_or(&DiodeMode::Off),
                         },
                     ));
+                }
+                Part::Bjt { e, c, b, pnp, .. } => {
+                    elems.push((
+                        i,
+                        Elem::Bjt {
+                            e: *e,
+                            c: *c,
+                            b: *b,
+                            pnp: *pnp,
+                            g_be: 1.0 / 20.0,
+                            v_be_on: 0.65,
+                            beta: 100.0,
+                            g_ce_sat: 1.0 / 0.5,
+                            v_ce_sat: 0.2,
+                            mode: *bjt_mode.get(&i).unwrap_or(&BjtMode::Cutoff),
+                        },
+                    ));
+                }
+                Part::LcdI2c { pins, .. } => {
+                    // Điện trở kéo lên I2C 4.7 kΩ trên module (SDA -> VCC, SCL -> VCC)
+                    let (vcc, sda, scl) = (pins[1], pins[2], pins[3]);
+                    elems.push((i, Elem::R { a: sda, b: vcc, g: 1.0 / 4700.0 }));
+                    elems.push((i, Elem::R { a: scl, b: vcc, g: 1.0 / 4700.0 }));
                 }
                 Part::Gpio { net, level } => match level {
                     L1 => elems.push((i, Elem::Thev { n: *net, g: 1.0 / GPIO_OUT_R, v: GPIO_V })),
@@ -815,6 +1328,7 @@ impl Circuit {
         let mut v = vec![0.0; n];
         let mut led_i: HashMap<usize, f64> = HashMap::new();
         let mut diode_st: HashMap<usize, DiodeState> = HashMap::new();
+        let mut bjt_st: HashMap<usize, BjtState> = HashMap::new();
         for _ in 0..40 {
             // lắp ma trận
             let mut g = vec![vec![0.0; unk]; unk];
@@ -884,6 +1398,68 @@ impl Circuit {
                             }
                         }
                     }
+                    Elem::Bjt { e, c, b, pnp, g_be, v_be_on, beta, g_ce_sat, v_ce_sat, mode } => {
+                        let (be_p, be_n) = if *pnp { (*e, *b) } else { (*b, *e) };
+                        let (ce_p, ce_n) = if *pnp { (*e, *c) } else { (*c, *e) };
+                        match mode {
+                            BjtMode::Cutoff => {}
+                            BjtMode::Active => {
+                                stamp(be_p, be_n, *g_be, &mut g, &mut rhs);
+                                if idx_of[be_p] != usize::MAX {
+                                    rhs[idx_of[be_p]] += g_be * v_be_on;
+                                }
+                                if idx_of[be_n] != usize::MAX {
+                                    rhs[idx_of[be_n]] -= g_be * v_be_on;
+                                }
+                                stamp(ce_p, ce_n, 1e-4, &mut g, &mut rhs);
+                                let gm = beta * g_be;
+                                if idx_of[ce_p] != usize::MAX {
+                                    let row = idx_of[ce_p];
+                                    if idx_of[be_p] != usize::MAX {
+                                        g[row][idx_of[be_p]] += gm;
+                                    } else {
+                                        rhs[row] -= gm * val(be_p).unwrap();
+                                    }
+                                    if idx_of[be_n] != usize::MAX {
+                                        g[row][idx_of[be_n]] -= gm;
+                                    } else {
+                                        rhs[row] += gm * val(be_n).unwrap();
+                                    }
+                                    rhs[row] += gm * v_be_on;
+                                }
+                                if idx_of[ce_n] != usize::MAX {
+                                    let row = idx_of[ce_n];
+                                    if idx_of[be_p] != usize::MAX {
+                                        g[row][idx_of[be_p]] -= gm;
+                                    } else {
+                                        rhs[row] += gm * val(be_p).unwrap();
+                                    }
+                                    if idx_of[be_n] != usize::MAX {
+                                        g[row][idx_of[be_n]] += gm;
+                                    } else {
+                                        rhs[row] -= gm * val(be_n).unwrap();
+                                    }
+                                    rhs[row] -= gm * v_be_on;
+                                }
+                            }
+                            BjtMode::Saturation => {
+                                stamp(be_p, be_n, *g_be, &mut g, &mut rhs);
+                                if idx_of[be_p] != usize::MAX {
+                                    rhs[idx_of[be_p]] += g_be * v_be_on;
+                                }
+                                if idx_of[be_n] != usize::MAX {
+                                    rhs[idx_of[be_n]] -= g_be * v_be_on;
+                                }
+                                stamp(ce_p, ce_n, *g_ce_sat, &mut g, &mut rhs);
+                                if idx_of[ce_p] != usize::MAX {
+                                    rhs[idx_of[ce_p]] += g_ce_sat * v_ce_sat;
+                                }
+                                if idx_of[ce_n] != usize::MAX {
+                                    rhs[idx_of[ce_n]] -= g_ce_sat * v_ce_sat;
+                                }
+                            }
+                        }
+                    }
                     Elem::Thev { n: net, g: c, v: vs } => {
                         if idx_of[*net] != usize::MAX {
                             let i = idx_of[*net];
@@ -921,6 +1497,7 @@ impl Circuit {
             let mut changed = false;
             led_i.clear();
             diode_st.clear();
+            bjt_st.clear();
             for (pi, e) in elems.iter_mut() {
                 match e {
                     Elem::Led { a, k, g: c, vf0, on } => {
@@ -980,6 +1557,52 @@ impl Circuit {
                         }
                         diode_mode.insert(*pi, *mode);
                     }
+                    Elem::Bjt { e, c, b, pnp, g_be, v_be_on, beta, g_ce_sat, v_ce_sat, mode } => {
+                        let (be_p, be_n) = if *pnp { (*e, *b) } else { (*b, *e) };
+                        let (ce_p, ce_n) = if *pnp { (*e, *c) } else { (*c, *e) };
+                        let vbe_eff = v[be_p] - v[be_n];
+                        let vce_eff = v[ce_p] - v[ce_n];
+                        let ib_est = (*g_be * (vbe_eff - *v_be_on)).max(0.0);
+                        match *mode {
+                            BjtMode::Cutoff => {
+                                if vbe_eff > *v_be_on + 1e-6 {
+                                    *mode = if vce_eff <= *v_ce_sat { BjtMode::Saturation } else { BjtMode::Active };
+                                    changed = true;
+                                } else {
+                                    bjt_st.insert(*pi, BjtState { ib: 0.0, ic: 0.0, vbe: v[*b] - v[*e], vce: v[*c] - v[*e], mode: BjtMode::Cutoff });
+                                }
+                            }
+                            BjtMode::Active => {
+                                let ib = *g_be * (vbe_eff - *v_be_on);
+                                if ib < -1e-9 {
+                                    *mode = BjtMode::Cutoff;
+                                    changed = true;
+                                } else if vce_eff < *v_ce_sat + *beta * ib / *g_ce_sat {
+                                    *mode = BjtMode::Saturation;
+                                    changed = true;
+                                } else {
+                                    let ic = (*beta * ib + 1e-4 * vce_eff).max(0.0);
+                                    bjt_st.insert(*pi, BjtState { ib: ib.max(0.0), ic, vbe: v[*b] - v[*e], vce: v[*c] - v[*e], mode: BjtMode::Active });
+                                }
+                            }
+                            BjtMode::Saturation => {
+                                let ib = *g_be * (vbe_eff - *v_be_on);
+                                if ib < -1e-9 {
+                                    *mode = BjtMode::Cutoff;
+                                    changed = true;
+                                } else {
+                                    let ic = (*g_ce_sat * (vce_eff - *v_ce_sat)).max(0.0);
+                                    if ic > *beta * ib + 1e-6 {
+                                        *mode = BjtMode::Active;
+                                        changed = true;
+                                    } else {
+                                        bjt_st.insert(*pi, BjtState { ib: ib_est, ic, vbe: v[*b] - v[*e], vce: v[*c] - v[*e], mode: BjtMode::Saturation });
+                                    }
+                                }
+                            }
+                        }
+                        bjt_mode.insert(*pi, *mode);
+                    }
                     _ => {}
                 }
             }
@@ -987,7 +1610,7 @@ impl Circuit {
                 break;
             }
         }
-        (v, led_i, diode_st)
+        (v, led_i, diode_st, bjt_st)
     }
 
     /// Mức logic của từng net theo ngưỡng TTL; net không nối được tới nguồn/ngõ ra nào là "thả nổi".
@@ -1022,6 +1645,19 @@ impl Circuit {
                 | Part::Diode { a, k: b, .. } => {
                     let (ra, rb) = (find(&mut parent, *a), find(&mut parent, *b));
                     parent[ra] = rb;
+                }
+                Part::Bjt { e, c, b, .. } => {
+                    for (x, y) in [(*e, *b), (*e, *c)] {
+                        let (rx, ry) = (find(&mut parent, x), find(&mut parent, y));
+                        parent[rx] = ry;
+                    }
+                }
+                Part::LcdI2c { pins, .. } => {
+                    let (vcc, sda, scl) = (pins[1], pins[2], pins[3]);
+                    for (x, y) in [(vcc, sda), (vcc, scl)] {
+                        let (rx, ry) = (find(&mut parent, x), find(&mut parent, y));
+                        parent[rx] = ry;
+                    }
                 }
                 Part::Capacitor { a, b, .. } if dt > 0.0 => {
                     let (ra, rb) = (find(&mut parent, *a), find(&mut parent, *b));
@@ -1350,5 +1986,412 @@ mod tests {
         c.parts[1] = Part::Capacitor { a: 1, b: 0, farads: 100e-6, polarized: true };
         let sol_fwd = c.solve(&mut State::default());
         assert!(!sol_fwd.warnings.iter().any(|w| w.kind == WarnKind::ReversePolarity));
+    }
+
+    #[test]
+    fn lcd_i2c_end_to_end_with_arduino_sketch() {
+        use crate::uno_sim::UnoSim;
+        let src = r#"
+            #include <Wire.h>
+            #include <LiquidCrystal_I2C.h>
+            LiquidCrystal_I2C lcd(0x27, 16, 2);
+            void setup() {
+                lcd.init();
+                lcd.backlight();
+                lcd.setCursor(0, 0);
+                lcd.print("Hello Orion!");
+                lcd.setCursor(0, 1);
+                lcd.print("I2C 0x27 OK");
+            }
+            void loop() {}
+        "#;
+        let mut uno = UnoSim::new(src).unwrap();
+        assert!(!uno.i2c_tx_queue.is_empty(), "Sketch should queue I2C transitions");
+
+        // nets: 0=GND, 1=5V, 2=SDA, 3=SCL
+        let mut c = Circuit { n_nets: 4, parts: vec![] };
+        c.parts.push(Part::Supply { plus: 1, minus: 0, volts: 5.0, on: true });
+        c.parts.push(Part::Driver { net: 2, volts: None, r_out: 40.0 }); // SDA (part 1)
+        c.parts.push(Part::Driver { net: 3, volts: None, r_out: 40.0 }); // SCL (part 2)
+        c.parts.push(Part::LcdI2c { pins: vec![0, 1, 2, 3], addr: 0x27, size: LcdSize::C16x2, contrast: 0.70, label: "LCD_I2C".into() }); // part 3
+
+        let mut st = State::default();
+        let mut sol = c.solve(&mut st);
+        // Idle pull-ups should keep SDA and SCL HIGH
+        assert!(sol.v[2] > 4.5 && sol.v[3] > 4.5);
+
+        for (sda_hi, scl_hi) in std::mem::take(&mut uno.i2c_tx_queue) {
+            c.parts[1] = Part::Driver { net: 2, volts: if sda_hi { None } else { Some(0.0) }, r_out: 40.0 };
+            c.parts[2] = Part::Driver { net: 3, volts: if scl_hi { None } else { Some(0.0) }, r_out: 40.0 };
+            sol = c.solve(&mut st);
+        }
+        let view = &sol.lcd[&3];
+        assert!(view.powered && view.backlight && view.contrast == 2);
+        assert_eq!(view.lines[0], "Hello Orion!    ");
+        assert_eq!(view.lines[1], "I2C 0x27 OK     ");
+        assert!(view.notes.is_empty(), "{:?}", view.notes);
+    }
+
+    #[test]
+    fn lcd_parallel_4bit_custom_char_end_to_end() {
+        use crate::uno_sim::UnoSim;
+        let src = r#"
+            #include <LiquidCrystal.h>
+            LiquidCrystal lcd(12, 11, 5, 4, 3, 2);
+            byte name0x0[] = { B00000, B00000, B11011, B11111, B01110, B00100, B00000, B00000 };
+            void setup() {
+                lcd.begin(16, 2);
+                lcd.createChar(0, name0x0);
+                lcd.write(0);
+            }
+            void loop() {}
+        "#;
+        let mut uno = UnoSim::new(src).unwrap();
+        assert!(!uno.pin_tx_queue.is_empty());
+
+        // nets: 0=GND, 1=5V, 2=V0(0.8V), 3=RS(D12), 4=E(D11), 5=D4(D5), 6=D5(D4), 7=D6(D3), 8=D7(D2)
+        // nets 9..13 = floating D0..D3 and RW=GND(0)
+        let mut c = Circuit { n_nets: 13, parts: vec![] };
+        c.parts.push(Part::Supply { plus: 1, minus: 0, volts: 5.0, on: true });
+        c.parts.push(Part::Supply { plus: 2, minus: 0, volts: 0.8, on: true });
+        // Driver indices 2..=7 correspond to Arduino pins 12, 11, 5, 4, 3, 2
+        c.parts.push(Part::Driver { net: 3, volts: Some(0.0), r_out: 40.0 }); // 2: RS (D12)
+        c.parts.push(Part::Driver { net: 4, volts: Some(0.0), r_out: 40.0 }); // 3: E  (D11)
+        c.parts.push(Part::Driver { net: 5, volts: Some(0.0), r_out: 40.0 }); // 4: D4 (D5)
+        c.parts.push(Part::Driver { net: 6, volts: Some(0.0), r_out: 40.0 }); // 5: D5 (D4)
+        c.parts.push(Part::Driver { net: 7, volts: Some(0.0), r_out: 40.0 }); // 6: D6 (D3)
+        c.parts.push(Part::Driver { net: 8, volts: Some(0.0), r_out: 40.0 }); // 7: D7 (D2)
+        // LCD pins: [VSS, VDD, V0, RS, RW, E, D0, D1, D2, D3, D4, D5, D6, D7, A, K]
+        c.parts.push(Part::Lcd {
+            pins: vec![0, 1, 2, 3, 0, 4, 9, 10, 11, 12, 5, 6, 7, 8, 1, 0],
+            size: LcdSize::C16x2,
+            label: "LCD1602".into(),
+        }); // part 8
+
+        let mut st = State::default();
+        let mut sol = c.solve(&mut st);
+        for step in std::mem::take(&mut uno.pin_tx_queue) {
+            for (pin, lv) in step {
+                let pi = match pin {
+                    12 => 2,
+                    11 => 3,
+                    5 => 4,
+                    4 => 5,
+                    3 => 6,
+                    2 => 7,
+                    _ => continue,
+                };
+                let net = match pi {
+                    2 => 3,
+                    3 => 4,
+                    4 => 5,
+                    5 => 6,
+                    6 => 7,
+                    _ => 8,
+                };
+                let v = match lv {
+                    crate::logic::Logic::L1 => Some(5.0),
+                    crate::logic::Logic::L0 => Some(0.0),
+                    _ => None,
+                };
+                c.parts[pi] = Part::Driver { net, volts: v, r_out: 40.0 };
+            }
+            sol = c.solve(&mut st);
+        }
+        let view = &sol.lcd[&8];
+        assert!(view.powered && view.backlight && view.contrast == 2);
+        assert_eq!(view.cells[0][0], 0);
+        assert_eq!(
+            view.cell_bitmap(0, 0),
+            [0b00000, 0b00000, 0b11011, 0b11111, 0b01110, 0b00100, 0b00000, 0b00000]
+        );
+    }
+
+    #[test]
+    fn lcd_i2c_custom_char_end_to_end() {
+        use crate::uno_sim::UnoSim;
+        let src = r#"
+            #include <Wire.h>
+            #include <LiquidCrystal_I2C.h>
+            LiquidCrystal_I2C lcd(0x27, 16, 2);
+            byte name0x0[] = { B00000, B00000, B11011, B11111, B01110, B00100, B00000, B00000 };
+            void setup() {
+                lcd.begin(16, 2);
+                lcd.createChar(0, name0x0);
+                lcd.write(0);
+            }
+            void loop() {}
+        "#;
+        let mut uno = UnoSim::new(src).unwrap();
+        assert!(!uno.i2c_tx_queue.is_empty());
+
+        let mut c = Circuit { n_nets: 4, parts: vec![] };
+        c.parts.push(Part::Supply { plus: 1, minus: 0, volts: 5.0, on: true });
+        c.parts.push(Part::Driver { net: 2, volts: None, r_out: 40.0 });
+        c.parts.push(Part::Driver { net: 3, volts: None, r_out: 40.0 });
+        c.parts.push(Part::LcdI2c { pins: vec![0, 1, 2, 3], addr: 0x27, size: LcdSize::C16x2, contrast: 0.70, label: "LCD_I2C".into() });
+
+        let mut st = State::default();
+        let mut sol = c.solve(&mut st);
+        for (sda_hi, scl_hi) in std::mem::take(&mut uno.i2c_tx_queue) {
+            c.parts[1] = Part::Driver { net: 2, volts: if sda_hi { None } else { Some(0.0) }, r_out: 40.0 };
+            c.parts[2] = Part::Driver { net: 3, volts: if scl_hi { None } else { Some(0.0) }, r_out: 40.0 };
+            sol = c.solve(&mut st);
+        }
+        let view = &sol.lcd[&3];
+        assert!(view.powered && view.backlight && view.contrast == 2);
+        assert_eq!(view.cells[0][0], 0);
+        assert_eq!(
+            view.cell_bitmap(0, 0),
+            [0b00000, 0b00000, 0b11011, 0b11111, 0b01110, 0b00100, 0b00000, 0b00000]
+        );
+    }
+
+    #[test]
+    fn lcd_2004_parallel_end_to_end() {
+        use crate::uno_sim::UnoSim;
+        let src = r#"
+            #include <LiquidCrystal.h>
+            LiquidCrystal lcd(12, 11, 5, 4, 3, 2);
+            void setup() {
+                lcd.begin(20, 4);
+                lcd.setCursor(0, 0); lcd.print("Row 0: LCD 2004");
+                lcd.setCursor(0, 1); lcd.print("Row 1: Parallel");
+                lcd.setCursor(0, 2); lcd.print("Row 2: HD44780");
+                lcd.setCursor(0, 3); lcd.print("Row 3: Orion OK");
+            }
+            void loop() {}
+        "#;
+        let mut uno = UnoSim::new(src).unwrap();
+        assert!(!uno.pin_tx_queue.is_empty());
+
+        let mut c = Circuit { n_nets: 13, parts: vec![] };
+        c.parts.push(Part::Supply { plus: 1, minus: 0, volts: 5.0, on: true });
+        c.parts.push(Part::Supply { plus: 2, minus: 0, volts: 0.8, on: true });
+        c.parts.push(Part::Driver { net: 3, volts: Some(0.0), r_out: 40.0 });
+        c.parts.push(Part::Driver { net: 4, volts: Some(0.0), r_out: 40.0 });
+        c.parts.push(Part::Driver { net: 5, volts: Some(0.0), r_out: 40.0 });
+        c.parts.push(Part::Driver { net: 6, volts: Some(0.0), r_out: 40.0 });
+        c.parts.push(Part::Driver { net: 7, volts: Some(0.0), r_out: 40.0 });
+        c.parts.push(Part::Driver { net: 8, volts: Some(0.0), r_out: 40.0 });
+        c.parts.push(Part::Lcd {
+            pins: vec![0, 1, 2, 3, 0, 4, 9, 10, 11, 12, 5, 6, 7, 8, 1, 0],
+            size: LcdSize::C20x4,
+            label: "LCD2004".into(),
+        });
+
+        let mut st = State::default();
+        let mut sol = c.solve(&mut st);
+        for step in std::mem::take(&mut uno.pin_tx_queue) {
+            for (pin, lv) in step {
+                let (pi, net) = match pin {
+                    12 => (2, 3),
+                    11 => (3, 4),
+                    5 => (4, 5),
+                    4 => (5, 6),
+                    3 => (6, 7),
+                    2 => (7, 8),
+                    _ => continue,
+                };
+                let v = match lv {
+                    crate::logic::Logic::L1 => Some(5.0),
+                    crate::logic::Logic::L0 => Some(0.0),
+                    _ => None,
+                };
+                c.parts[pi] = Part::Driver { net, volts: v, r_out: 40.0 };
+            }
+            sol = c.solve(&mut st);
+        }
+        let view = &sol.lcd[&8];
+        assert!(view.powered && view.backlight && view.contrast == 2);
+        assert_eq!(view.size, LcdSize::C20x4);
+        assert_eq!(view.all_lines.len(), 4);
+        assert_eq!(view.all_lines[0], "Row 0: LCD 2004     ");
+        assert_eq!(view.all_lines[1], "Row 1: Parallel     ");
+        assert_eq!(view.all_lines[2], "Row 2: HD44780      ");
+        assert_eq!(view.all_lines[3], "Row 3: Orion OK     ");
+    }
+
+    #[test]
+    fn lcd_2004_i2c_end_to_end_and_contrast() {
+        use crate::uno_sim::UnoSim;
+        let src = r#"
+            #include <Wire.h>
+            #include <LiquidCrystal_I2C.h>
+            LiquidCrystal_I2C lcd(0x27, 20, 4);
+            void setup() {
+                lcd.init();
+                lcd.backlight();
+                lcd.setCursor(0, 0); lcd.print("2004 I2C Line 0");
+                lcd.setCursor(0, 1); lcd.print("2004 I2C Line 1");
+                lcd.setCursor(0, 2); lcd.print("2004 I2C Line 2");
+                lcd.setCursor(0, 3); lcd.print("2004 I2C Line 3");
+            }
+            void loop() {}
+        "#;
+        let mut uno = UnoSim::new(src).unwrap();
+        assert!(!uno.i2c_tx_queue.is_empty());
+
+        let mut c = Circuit { n_nets: 4, parts: vec![] };
+        c.parts.push(Part::Supply { plus: 1, minus: 0, volts: 5.0, on: true });
+        c.parts.push(Part::Driver { net: 2, volts: None, r_out: 40.0 });
+        c.parts.push(Part::Driver { net: 3, volts: None, r_out: 40.0 });
+        c.parts.push(Part::LcdI2c {
+            pins: vec![0, 1, 2, 3],
+            addr: 0x27,
+            size: LcdSize::C20x4,
+            contrast: 0.70,
+            label: "LCD2004_I2C".into(),
+        });
+
+        let mut st = State::default();
+        let _ = c.solve(&mut st);
+        for (sda_hi, scl_hi) in std::mem::take(&mut uno.i2c_tx_queue) {
+            c.parts[1] = Part::Driver { net: 2, volts: if sda_hi { None } else { Some(0.0) }, r_out: 40.0 };
+            c.parts[2] = Part::Driver { net: 3, volts: if scl_hi { None } else { Some(0.0) }, r_out: 40.0 };
+            let _ = c.solve(&mut st);
+        }
+
+        for (pos, expected_bucket) in [(0.05, 0u8), (0.25, 1), (0.70, 2), (0.95, 3)] {
+            if let Part::LcdI2c { contrast, .. } = &mut c.parts[3] {
+                *contrast = pos;
+            }
+            let sol = c.solve(&mut st);
+            let view = &sol.lcd[&3];
+            assert_eq!(view.contrast, expected_bucket);
+            assert_eq!(view.size, LcdSize::C20x4);
+            assert_eq!(view.all_lines[0], "2004 I2C Line 0     ");
+            assert_eq!(view.all_lines[1], "2004 I2C Line 1     ");
+            assert_eq!(view.all_lines[2], "2004 I2C Line 2     ");
+            assert_eq!(view.all_lines[3], "2004 I2C Line 3     ");
+        }
+    }
+
+    #[test]
+    fn bd139_npn_cutoff_active_saturation() {
+        // nets: 0=GND(E), 1=VCC(12V), 2=VBB(5V), 3=C, 4=B
+        let mut c = Circuit { n_nets: 5, parts: vec![] };
+        c.parts.push(Part::Supply { plus: 1, minus: 0, volts: 12.0, on: true });
+        c.parts.push(Part::Supply { plus: 2, minus: 0, volts: 5.0, on: true });
+        c.parts.push(Part::Resistor { a: 1, b: 3, ohms: 100.0 }); // Rc = 100 Ohm
+        c.parts.push(Part::Resistor { a: 0, b: 4, ohms: 10_000.0 }); // Cutoff: Rb to GND
+        c.parts.push(Part::Bjt { e: 0, c: 3, b: 4, pnp: false, label: "BD139".into() }); // part 4
+
+        let mut st = State::default();
+        let s_cut = c.solve(&mut st);
+        assert_eq!(s_cut.bjt[&4].mode, BjtMode::Cutoff);
+        assert!(s_cut.v[3] > 11.9 && s_cut.bjt[&4].ic < 1e-6);
+
+        // Active: Rb = 10 kOhm to 5V -> Ib ~ 0.434 mA, Ic ~ 43.4 mA, Vc ~ 7.66 V
+        c.parts[3] = Part::Resistor { a: 2, b: 4, ohms: 10_000.0 };
+        let s_act = c.solve(&mut st);
+        assert_eq!(s_act.bjt[&4].mode, BjtMode::Active);
+        assert!((s_act.bjt[&4].ic - 0.0434).abs() < 0.005, "ic={}", s_act.bjt[&4].ic);
+        assert!((s_act.v[3] - 7.66).abs() < 0.5, "vc={}", s_act.v[3]);
+
+        // Saturation: Rb = 1 kOhm to 5V -> Ib ~ 4.26 mA, beta*Ib > 118 mA -> Vce ~ 0.2 V
+        c.parts[3] = Part::Resistor { a: 2, b: 4, ohms: 1_000.0 };
+        let s_sat = c.solve(&mut st);
+        assert_eq!(s_sat.bjt[&4].mode, BjtMode::Saturation);
+        assert!(s_sat.v[3] < 0.35 && s_sat.bjt[&4].ic > 0.11);
+    }
+
+    #[test]
+    fn bd140_pnp_cutoff_active_saturation() {
+        // High-side PNP switch: E=5V (net 1), C (net 2) -> 100 Ohm -> GND (net 0), B (net 3)
+        let mut c = Circuit { n_nets: 4, parts: vec![] };
+        c.parts.push(Part::Supply { plus: 1, minus: 0, volts: 5.0, on: true });
+        c.parts.push(Part::Resistor { a: 2, b: 0, ohms: 100.0 }); // load Rc = 100 Ohm
+        c.parts.push(Part::Resistor { a: 1, b: 3, ohms: 1_000.0 }); // Cutoff: B tied to 5V
+        c.parts.push(Part::Bjt { e: 1, c: 2, b: 3, pnp: true, label: "BD140".into() }); // part 3
+
+        let mut st = State::default();
+        let s_cut = c.solve(&mut st);
+        assert_eq!(s_cut.bjt[&3].mode, BjtMode::Cutoff);
+        assert!(s_cut.v[2] < 0.05);
+
+        // Active: Rb = 20 kOhm to GND -> Ib ~ (5 - 0.65)/20020 ~ 0.217 mA, Ic ~ 21.7 mA, Vc ~ 2.17 V
+        c.parts[2] = Part::Resistor { a: 0, b: 3, ohms: 20_000.0 };
+        let s_act = c.solve(&mut st);
+        assert_eq!(s_act.bjt[&3].mode, BjtMode::Active);
+        assert!((s_act.v[2] - 2.17).abs() < 0.3, "vc={}", s_act.v[2]);
+
+        // Saturation: Rb = 1 kOhm to GND -> Vc ~ 4.78 V
+        c.parts[2] = Part::Resistor { a: 0, b: 3, ohms: 1_000.0 };
+        let s_sat = c.solve(&mut st);
+        assert_eq!(s_sat.bjt[&3].mode, BjtMode::Saturation);
+        assert!(s_sat.v[2] > 4.65 && s_sat.bjt[&3].ic > 0.045);
+    }
+
+    #[test]
+    fn measure_resistance_passive_networks() {
+        // Single resistor 1 kOhm
+        let c1 = Circuit {
+            n_nets: 2,
+            parts: vec![Part::Resistor { a: 0, b: 1, ohms: 1000.0 }],
+        };
+        assert!((c1.measure_resistance(0, 1, &[]).unwrap() - 1000.0).abs() < 1e-6);
+        assert_eq!(c1.measure_resistance(0, 0, &[]), Some(0.0));
+
+        // Series: 1000 + 2200 = 3200 Ohm
+        let c_ser = Circuit {
+            n_nets: 3,
+            parts: vec![
+                Part::Resistor { a: 0, b: 1, ohms: 1000.0 },
+                Part::Resistor { a: 1, b: 2, ohms: 2200.0 },
+            ],
+        };
+        assert!((c_ser.measure_resistance(0, 2, &[]).unwrap() - 3200.0).abs() < 1e-4);
+
+        // Parallel: 1000 || 1000 = 500 Ohm
+        let c_par = Circuit {
+            n_nets: 2,
+            parts: vec![
+                Part::Resistor { a: 0, b: 1, ohms: 1000.0 },
+                Part::Resistor { a: 0, b: 1, ohms: 1000.0 },
+            ],
+        };
+        assert!((c_par.measure_resistance(0, 1, &[]).unwrap() - 500.0).abs() < 1e-6);
+
+        // Unbalanced Wheatstone bridge: A=0, B=1, C=2, D=3
+        // R_AC=100, R_AD=200, R_CD=300, R_CB=400, R_DB=500 -> exact R_AB
+        let c_bridge = Circuit {
+            n_nets: 4,
+            parts: vec![
+                Part::Resistor { a: 0, b: 2, ohms: 100.0 },
+                Part::Resistor { a: 0, b: 3, ohms: 200.0 },
+                Part::Resistor { a: 2, b: 3, ohms: 300.0 },
+                Part::Resistor { a: 2, b: 1, ohms: 400.0 },
+                Part::Resistor { a: 3, b: 1, ohms: 500.0 },
+            ],
+        };
+        let r_bridge = c_bridge.measure_resistance(0, 1, &[]).unwrap();
+        // Delta-Y: Ra = 100*200/600 = 33.3333, Rc = 50, Rd = 100; 450||600 = 257.1429 -> 290.4761905
+        assert!((r_bridge - 290.4761905).abs() < 1e-4, "r_bridge={r_bridge}");
+
+        // Potentiometer 10 kOhm at pos = 0.25 -> a-w = 2500, w-b = 7500
+        let c_pot = Circuit {
+            n_nets: 3,
+            parts: vec![Part::Pot { a: 0, w: 1, b: 2, ohms: 10_000.0, pos: 0.25 }],
+        };
+        assert!((c_pot.measure_resistance(0, 1, &[]).unwrap() - 2500.0).abs() < 1e-4);
+        assert!((c_pot.measure_resistance(1, 2, &[]).unwrap() - 7500.0).abs() < 1e-4);
+
+        // Open circuit -> None
+        let c_open = Circuit {
+            n_nets: 4,
+            parts: vec![Part::Resistor { a: 0, b: 1, ohms: 1000.0 }],
+        };
+        assert_eq!(c_open.measure_resistance(0, 2, &[]), None);
+
+        // ignore_parts excludes 10 MOhm VOM input resistor when measuring 10 MOhm DUT
+        let c_ign = Circuit {
+            n_nets: 2,
+            parts: vec![
+                Part::Resistor { a: 0, b: 1, ohms: 10_000_000.0 },
+                Part::Resistor { a: 0, b: 1, ohms: 10_000_000.0 },
+            ],
+        };
+        assert!((c_ign.measure_resistance(0, 1, &[1]).unwrap() - 10_000_000.0).abs() < 1.0);
     }
 }

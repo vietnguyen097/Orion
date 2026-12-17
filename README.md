@@ -30,7 +30,7 @@
 
 Tải trực tiếp file thực thi cho Windows và mở lên sử dụng ngay (không cần cài đặt):
 
-- 👉 **[Tải Orion cho Windows (`orion.exe`)](https://github.com/vietnguyen097/Orion/raw/main/dist/orion.exe)**
+-**[Tải Orion cho Windows (`orion.exe`)](https://github.com/vietnguyen097/Orion/raw/main/dist/orion.exe)**
 
 > **Lưu ý:** Sau khi tải về, chỉ cần nhấp đúp vào `orion.exe` để chạy ứng dụng. Nếu Windows SmartScreen hiện cảnh báo, chọn **More info** → **Run anyway**. (Nếu dùng tính năng mô phỏng Verilator qua WSL khi chạy file `.exe` độc lập, cần trỏ biến môi trường `ORION_ROOT` tới thư mục chứa `data/` và `hdl/`).
 

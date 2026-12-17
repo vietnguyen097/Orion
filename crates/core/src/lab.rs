@@ -180,6 +180,7 @@ pub fn ordered_leds(board: &Board, built: &Built) -> Vec<usize> {
         Hole::Scope { board, pin } => (8000 + *board as u32 * 100 + *pin as u32, 0),
         Hole::Supply { board, pin } => (9000 + *board as u32 * 100 + *pin as u32, 0),
         Hole::Gen { board, pin } => (10000 + *board as u32 * 100 + *pin as u32, 0),
+        Hole::Vom { board, pin } => (14000 + *board as u32 * 100 + *pin as u32, 0),
         Hole::Free { id, pin } => (11000 + *id as u32 * 100 + *pin as u32, 0),
     };
     let mut v: Vec<((u32, u32), usize)> = vec![];
@@ -486,7 +487,12 @@ pub fn floating_matters(c: &Circuit, w: &crate::circuit::Warning) -> bool {
                 degree[*w] += 1;
                 degree[*b] += 1;
             }
-            Part::Lcd { pins, .. } => pins.iter().for_each(|n| degree[*n] += 1),
+            Part::Lcd { pins, .. } | Part::LcdI2c { pins, .. } => pins.iter().for_each(|n| degree[*n] += 1),
+            Part::Bjt { e, c, b, .. } => {
+                degree[*e] += 1;
+                degree[*c] += 1;
+                degree[*b] += 1;
+            }
         }
     }
     let name = &ic.def.pins[pin].name;

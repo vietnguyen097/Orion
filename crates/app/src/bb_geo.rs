@@ -97,6 +97,7 @@ impl Geo {
             | Hole::Scope { .. }
             | Hole::Supply { .. }
             | Hole::Gen { .. }
+            | Hole::Vom { .. }
             | Hole::Free { .. }
             | Hole::ExtMain { .. }
             | Hole::ExtRail { .. } => (0.0, TOP),

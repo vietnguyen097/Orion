@@ -5,6 +5,17 @@ pub const L298N_SIZE: Vec2 = Vec2::new(220.0, 224.0);
 pub const MOTOR_SIZE: Vec2 = Vec2::new(116.0, 186.0);
 pub const SERVO_SIZE: Vec2 = Vec2::new(68.0, 166.0);
 pub const HCSR04_SIZE: Vec2 = Vec2::new(180.0, 122.0);
+pub const VOM_SIZE: Vec2 = Vec2::new(150.0, 270.0);
+
+/// Tọa độ 3 giắc cắm VOM: 0 = A/mA (I), 1 = COM, 2 = V/Ω.
+pub fn vom_pin_pos(pin: u8) -> Option<Pos2> {
+    match pin {
+        0 => Some(Pos2::new(34.0, 224.0)),  // A mA
+        1 => Some(Pos2::new(75.0, 234.0)),  // COM
+        2 => Some(Pos2::new(116.0, 224.0)), // V Ω Hz
+        _ => None,
+    }
+}
 
 /// Tọa độ chân L298N: 0..=3 (OUT1..OUT4), 4=+12V, 5=GND, 6=+5V, 7=ENA, 8..=11=IN1..IN4, 12=ENB.
 pub fn l298n_pin_pos(pin: u8) -> Option<Pos2> {
@@ -383,11 +394,20 @@ pub fn paint_hcsr04(p: &Painter, rect: Rect, dist_cm: f32, powered: bool) {
         if let Some(lp) = hcsr04_pin_pos(idx as u8) {
             let c = rect.min + lp.to_vec2() * k;
             let pad_c = pt(lp.x, 86.0);
-            p.rect_filled(Rect::from_center_size(c, Vec2::new(3.2 * k, 28.0 * k)), 1.0, Color32::from_rgb(0xc8, 0xcc, 0xd2));
+            let pin_rect = Rect::from_min_max(
+                Pos2::new(c.x - 1.6 * k, pad_c.y),
+                Pos2::new(c.x + 1.6 * k, c.y + 1.6 * k),
+            );
+            p.rect_filled(pin_rect, 1.0, Color32::from_rgb(0xc8, 0xcc, 0xd2));
             p.rect_filled(Rect::from_center_size(pad_c, Vec2::new(6.8 * k, 11.0 * k)), 3.0 * k, Color32::from_rgb(0x9a, 0x9e, 0xa4));
             p.circle_filled(pad_c, 1.8 * k, Color32::from_rgb(0xdc, 0xe0, 0xe4));
             if k >= 0.4 {
-                p.text(pt(lp.x, 70.0), Align2::CENTER_CENTER, *lbl, FontId::proportional(6.5 * k), Color32::WHITE);
+                let galley = p.fonts(|f| f.layout_no_wrap((*lbl).to_owned(), FontId::proportional(6.5 * k), Color32::WHITE));
+                let half = galley.size() * 0.5;
+                let angle = -std::f32::consts::FRAC_PI_2;
+                let (sin, cos) = angle.sin_cos();
+                let rot = Vec2::new(half.x * cos - half.y * sin, half.x * sin + half.y * cos);
+                p.add(eframe::egui::epaint::TextShape::new(pt(lp.x, 68.0) - rot, galley, Color32::WHITE).with_angle(angle));
             }
         }
     }
@@ -395,4 +415,356 @@ pub fn paint_hcsr04(p: &Painter, rect: Rect, dist_cm: f32, powered: bool) {
     if k >= 0.45 && powered {
         p.text(pt(90.0, 48.0), Align2::CENTER_CENTER, format!("{dist_cm:.0} cm"), FontId::proportional(8.8 * k), Color32::from_rgb(0x90, 0xf0, 0xb8));
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VomActiveMode {
+    Volt,
+    Ohm,
+    Amp,
+}
+
+#[derive(Debug, Clone)]
+pub struct VomDisplay {
+    pub powered: bool,
+    pub active_mode: VomActiveMode,
+    pub is_ac: bool,
+    pub is_live_warn: bool,
+    pub negative: bool,
+    pub digits: String,
+    pub unit: String,
+    pub bar_frac: f32,
+}
+
+fn seg_mask(ch: char) -> u8 {
+    // Bitmask: 0=A(top), 1=B(top-right), 2=C(bot-right), 3=D(bot), 4=E(bot-left), 5=F(top-left), 6=G(mid)
+    match ch {
+        '0' | 'O' => 0b0111111,
+        '1' => 0b0000110,
+        '2' => 0b1011011,
+        '3' => 0b1001111,
+        '4' => 0b1100110,
+        '5' => 0b1101101,
+        '6' => 0b1111101,
+        '7' => 0b0000111,
+        '8' => 0b1111111,
+        '9' => 0b1101111,
+        'L' => 0b0111000,
+        '-' => 0b1000000,
+        _ => 0,
+    }
+}
+
+fn paint_7seg_digit(p: &Painter, origin: Pos2, w: f32, h: f32, t: f32, mask: u8, lit_col: Color32, ghost_col: Color32) {
+    let x0 = origin.x;
+    let x1 = origin.x + w;
+    let y0 = origin.y;
+    let ym = origin.y + h * 0.5;
+    let y1 = origin.y + h;
+    let ht = t * 0.5;
+    let g = (t * 0.35).max(0.5);
+
+    let h_seg = |cx0: f32, cx1: f32, cy: f32| -> Vec<Pos2> {
+        vec![
+            Pos2::new(cx0 + g, cy),
+            Pos2::new(cx0 + g + ht, cy - ht),
+            Pos2::new(cx1 - g - ht, cy - ht),
+            Pos2::new(cx1 - g, cy),
+            Pos2::new(cx1 - g - ht, cy + ht),
+            Pos2::new(cx0 + g + ht, cy + ht),
+        ]
+    };
+    let v_seg = |cx: f32, cy0: f32, cy1: f32| -> Vec<Pos2> {
+        vec![
+            Pos2::new(cx, cy0 + g),
+            Pos2::new(cx + ht, cy0 + g + ht),
+            Pos2::new(cx + ht, cy1 - g - ht),
+            Pos2::new(cx, cy1 - g),
+            Pos2::new(cx - ht, cy1 - g - ht),
+            Pos2::new(cx - ht, cy0 + g + ht),
+        ]
+    };
+
+    let segs = [
+        h_seg(x0 + ht, x1 - ht, y0 + ht),
+        v_seg(x1 - ht, y0 + ht, ym),
+        v_seg(x1 - ht, ym, y1 - ht),
+        h_seg(x0 + ht, x1 - ht, y1 - ht),
+        v_seg(x0 + ht, ym, y1 - ht),
+        v_seg(x0 + ht, y0 + ht, ym),
+        h_seg(x0 + ht, x1 - ht, ym),
+    ];
+
+    for (bit, pts) in segs.into_iter().enumerate() {
+        let col = if (mask >> bit) & 1 != 0 { lit_col } else { ghost_col };
+        p.add(eframe::egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+    }
+}
+
+fn paint_7seg_display(
+    p: &Painter,
+    area: Rect,
+    k: f32,
+    negative: bool,
+    digits_str: &str,
+    lit_col: Color32,
+    ghost_col: Color32,
+) {
+    // Parse up to 4 digit slots + optional decimal point after each slot
+    let mut slots: Vec<(char, bool)> = Vec::with_capacity(4);
+    for ch in digits_str.chars() {
+        if ch == '.' {
+            if let Some(last) = slots.last_mut() {
+                last.1 = true;
+            }
+        } else if slots.len() < 4 {
+            slots.push((ch, false));
+        }
+    }
+    let is_ol = digits_str.trim() == "OL";
+    let mut padded = [(' ', false); 4];
+    if is_ol {
+        padded[1] = ('O', false);
+        padded[2] = ('L', false);
+    } else {
+        let offset = 4usize.saturating_sub(slots.len());
+        for (i, &slot) in slots.iter().enumerate() {
+            if offset + i < 4 {
+                padded[offset + i] = slot;
+            }
+        }
+    }
+
+    let sign_w = 6.5 * k;
+    let gap = 3.2 * k;
+    let digit_w = ((area.width() - sign_w - gap * 4.0) / 4.0).max(4.0);
+    let digit_h = area.height();
+    let seg_t = (2.4 * k).max(1.1);
+
+    // Minus sign
+    let minus_col = if negative { lit_col } else { ghost_col };
+    let my = area.center().y;
+    p.rect_filled(
+        Rect::from_center_size(Pos2::new(area.left() + sign_w * 0.45, my), Vec2::new(sign_w * 0.85, seg_t)),
+        0.5 * k,
+        minus_col,
+    );
+
+    let mut x = area.left() + sign_w + gap;
+    for &(ch, has_dot) in &padded {
+        paint_7seg_digit(
+            p,
+            Pos2::new(x, area.top()),
+            digit_w,
+            digit_h,
+            seg_t,
+            seg_mask(ch),
+            lit_col,
+            ghost_col,
+        );
+        let dot_c = Pos2::new(x + digit_w + gap * 0.48, area.bottom() - seg_t * 0.65);
+        p.circle_filled(dot_c, (1.35 * k).max(0.7), if has_dot { lit_col } else { ghost_col });
+        x += digit_w + gap;
+    }
+}
+
+pub fn paint_vom(
+    ui: &eframe::egui::Ui,
+    p: &Painter,
+    rect: Rect,
+    vi: usize,
+    disp: &VomDisplay,
+) -> (bool, bool, bool) {
+    let k = rect.width() / VOM_SIZE.x;
+    let pt = |x: f32, y: f32| rect.min + Vec2::new(x, y) * k;
+    let rc = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pt(x, y), Vec2::new(w, h) * k);
+
+    // 1. Vỏ bảo vệ cao su vàng Fluke-style + gân cầm nắm hai bên
+    let holster = rc(1.5, 1.5, 147.0, 267.0);
+    p.rect_filled(holster, 15.0 * k, Color32::from_rgb(0xe2, 0xa4, 0x1e));
+    p.rect_stroke(holster, 15.0 * k, Stroke::new(1.5 * k.max(0.7), Color32::from_rgb(0x9c, 0x6d, 0x0b)), StrokeKind::Inside);
+    for ry in (76..=192).step_by(10) {
+        let yf = ry as f32;
+        p.rect_filled(rc(0.5, yf, 4.0, 5.0), 1.5 * k, Color32::from_rgb(0xbe, 0x86, 0x12));
+        p.rect_filled(rc(145.5, yf, 4.0, 5.0), 1.5 * k, Color32::from_rgb(0xbe, 0x86, 0x12));
+    }
+
+    // 2. Thân mặt trước xám than mờ
+    let body = rc(8.0, 7.0, 134.0, 256.0);
+    p.rect_filled(body, 11.0 * k, Color32::from_rgb(0x24, 0x28, 0x30));
+    p.rect_stroke(body, 11.0 * k, Stroke::new(1.2 * k.max(0.6), Color32::from_rgb(0x14, 0x16, 0x1a)), StrokeKind::Inside);
+
+    let face = rc(12.0, 11.0, 126.0, 248.0);
+    p.rect_filled(face, 8.5 * k, Color32::from_rgb(0x1d, 0x21, 0x28));
+
+    // 3. Nhãn trên cùng: VOM + TRUE RMS badge + DIGITAL MULTIMETER
+    if k >= 0.35 {
+        p.text(pt(18.0, 21.0), Align2::LEFT_CENTER, "VOM", FontId::proportional(10.0 * k), Color32::WHITE);
+        let rms_pill = rc(45.0, 15.5, 34.0, 10.5);
+        p.rect_filled(rms_pill, 2.5 * k, Color32::from_rgb(0xe2, 0xa4, 0x1e));
+        p.text(rms_pill.center(), Align2::CENTER_CENTER, "TRUE RMS", FontId::proportional(4.8 * k), Color32::from_rgb(0x18, 0x1a, 0x1e));
+        p.text(pt(132.0, 21.0), Align2::RIGHT_CENTER, "MULTIMETER", FontId::proportional(5.0 * k), Color32::from_gray(195));
+    }
+
+    // 4. Màn hình LCD lõm (backlit sage-green khi bật)
+    let lcd_bezel = rc(16.0, 33.0, 118.0, 75.0);
+    p.rect_filled(lcd_bezel, 5.0 * k, Color32::from_rgb(0x10, 0x12, 0x16));
+    let lcd = rc(20.0, 37.0, 110.0, 67.0);
+    let lcd_bg = if disp.powered {
+        Color32::from_rgb(0xc2, 0xd1, 0xb8)
+    } else {
+        Color32::from_rgb(0x76, 0x80, 0x73)
+    };
+    p.rect_filled(lcd, 3.0 * k, lcd_bg);
+    p.line_segment([pt(20.5, 37.8), pt(129.5, 37.8)], Stroke::new(1.0 * k, Color32::from_rgba_unmultiplied(0, 0, 0, 45)));
+
+    let ink = Color32::from_rgb(0x16, 0x1c, 0x17);
+    let ghost = Color32::from_rgba_unmultiplied(0x16, 0x1c, 0x17, 22);
+
+    if disp.powered && k >= 0.32 {
+        // Hàng chỉ thị trên cùng: AC/DC/Ω | TRUE RMS / LIVE | AUTO
+        let left_badge = match disp.active_mode {
+            VomActiveMode::Ohm => "Ω",
+            VomActiveMode::Volt | VomActiveMode::Amp => {
+                if disp.is_ac { "AC" } else { "DC" }
+            }
+        };
+        p.text(pt(24.0, 44.0), Align2::LEFT_CENTER, left_badge, FontId::proportional(6.8 * k), ink);
+
+        if disp.is_live_warn {
+            let warn_rc = rc(48.0, 39.5, 42.0, 9.5);
+            p.rect_filled(warn_rc, 2.0 * k, ink);
+            p.text(warn_rc.center(), Align2::CENTER_CENTER, "LIVE!", FontId::proportional(5.5 * k), lcd_bg);
+        } else if disp.is_ac {
+            p.text(pt(72.0, 44.0), Align2::CENTER_CENTER, "TRUE RMS", FontId::proportional(5.3 * k), ink);
+        }
+        p.text(pt(126.0, 44.0), Align2::RIGHT_CENTER, "AUTO", FontId::proportional(5.8 * k), ink);
+
+        // 4 chữ số 7 đoạn + đơn vị
+        let seg_area = rc(23.0, 55.0, 72.0, 28.0);
+        paint_7seg_display(p, seg_area, k, disp.negative, &disp.digits, ink, ghost);
+        p.text(pt(126.0, 76.0), Align2::RIGHT_BOTTOM, &disp.unit, FontId::proportional(11.5 * k), ink);
+
+        // Thanh bar graph tương tự dưới đáy LCD (20 vạch)
+        let n_bars = 20usize;
+        let lit_bars = (disp.bar_frac.clamp(0.0, 1.0) * n_bars as f32).round() as usize;
+        for bi in 0..n_bars {
+            let bx = 24.0 + bi as f32 * 5.1;
+            let tall = if bi % 5 == 0 { 6.5 } else { 4.2 };
+            let by = 99.0 - tall;
+            let col = if bi < lit_bars { ink } else { ghost };
+            p.rect_filled(rc(bx, by, 3.2, tall), 0.5 * k, col);
+        }
+    }
+
+    // 5. Hàng điều khiển: CHỈ có nút trái (V / Ω); bên phải là dải đèn báo chế độ V / Ω / I (không có nút)
+    let sel_rc = rc(20.0, 118.0, 48.0, 22.0);
+    let sel_resp = ui
+        .interact(sel_rc, ui.id().with(("vom_sel", vi)), eframe::egui::Sense::click())
+        .on_hover_text("Chuyển đo Điện áp (V) / Điện trở (Ω)");
+    if sel_resp.hovered() {
+        ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
+    }
+    let sel_bg = if sel_resp.hovered() {
+        Color32::from_rgb(0x4a, 0x96, 0xf2)
+    } else {
+        Color32::from_rgb(0x2e, 0x76, 0xd4)
+    };
+    p.rect_filled(sel_rc, 4.5 * k, sel_bg);
+    p.rect_stroke(sel_rc, 4.5 * k, Stroke::new(1.0 * k, Color32::from_rgb(0x18, 0x42, 0x7a)), StrokeKind::Inside);
+    p.line_segment([pt(23.0, 119.5), pt(65.0, 119.5)], Stroke::new(0.9 * k, Color32::from_rgba_unmultiplied(255, 255, 255, 85)));
+    if k >= 0.35 {
+        p.text(sel_rc.center(), Align2::CENTER_CENTER, "V / Ω", FontId::proportional(7.5 * k), Color32::WHITE);
+    }
+
+    // Dải báo chế độ tự động bên phải (thay thế nút thừa bên phải)
+    let ind_rc = rc(76.0, 118.0, 54.0, 22.0);
+    p.rect_filled(ind_rc, 4.0 * k, Color32::from_rgb(0x15, 0x18, 0x1e));
+    p.rect_stroke(ind_rc, 4.0 * k, Stroke::new(0.8 * k, Color32::from_rgb(0x32, 0x38, 0x44)), StrokeKind::Inside);
+    let modes = [
+        (VomActiveMode::Volt, "V", 85.0_f32),
+        (VomActiveMode::Ohm, "Ω", 103.0_f32),
+        (VomActiveMode::Amp, "I", 121.0_f32),
+    ];
+    for (m, lbl, cx) in modes {
+        let active = disp.powered && disp.active_mode == m;
+        let led_col = if active {
+            match m {
+                VomActiveMode::Amp => Color32::from_rgb(0xf5, 0xb8, 0x2e),
+                _ => Color32::from_rgb(0x4a, 0xde, 0x80),
+            }
+        } else {
+            Color32::from_rgb(0x2c, 0x32, 0x3a)
+        };
+        p.circle_filled(pt(cx, 124.5), 2.2 * k, led_col);
+        if k >= 0.35 {
+            let txt_col = if active { Color32::WHITE } else { Color32::from_gray(135) };
+            p.text(pt(cx, 134.0), Align2::CENTER_CENTER, lbl, FontId::proportional(6.5 * k), txt_col);
+        }
+    }
+
+    // 6. Nút nguồn đỏ ở giữa + đèn báo nguồn nhỏ
+    let pwr_ring = rc(59.0, 146.0, 32.0, 30.0);
+    p.rect_filled(pwr_ring, 8.0 * k, Color32::from_rgb(0x12, 0x14, 0x18));
+    let pwr_rc = rc(61.0, 148.0, 28.0, 26.0);
+    let pwr_resp = ui
+        .interact(pwr_rc, ui.id().with(("vom_pwr", vi)), eframe::egui::Sense::click())
+        .on_hover_text("Bật / Tắt VOM");
+    if pwr_resp.hovered() {
+        ui.ctx().set_cursor_icon(eframe::egui::CursorIcon::PointingHand);
+    }
+    let pwr_col = if pwr_resp.hovered() {
+        Color32::from_rgb(0xe8, 0x45, 0x38)
+    } else {
+        Color32::from_rgb(0xc8, 0x2e, 0x24)
+    };
+    p.rect_filled(pwr_rc, 6.5 * k, pwr_col);
+    p.circle_stroke(pwr_rc.center() + Vec2::new(0.0, 1.0 * k), 5.6 * k, Stroke::new(1.6 * k, Color32::WHITE));
+    p.line_segment(
+        [pwr_rc.center() - Vec2::new(0.0, 6.5 * k), pwr_rc.center() + Vec2::new(0.0, 1.0 * k)],
+        Stroke::new(1.6 * k, Color32::WHITE),
+    );
+    let pwr_led = if disp.powered { Color32::from_rgb(0x4a, 0xde, 0x80) } else { Color32::from_rgb(0x3a, 0x22, 0x22) };
+    p.circle_filled(pt(102.0, 161.0), 2.3 * k, pwr_led);
+
+    // 7. Khoang giắc cắm dưới đáy (A mA | COM | V Ω)
+    let jack_bay = rc(15.0, 184.0, 120.0, 72.0);
+    p.rect_filled(jack_bay, 7.0 * k, Color32::from_rgb(0x16, 0x18, 0x1d));
+    p.rect_stroke(jack_bay, 7.0 * k, Stroke::new(0.9 * k, Color32::from_rgb(0x2e, 0x33, 0x3d)), StrokeKind::Inside);
+
+    if k >= 0.35 {
+        p.text(pt(21.0, 191.0), Align2::LEFT_CENTER, "4000 COUNTS", FontId::proportional(4.8 * k), Color32::from_gray(175));
+        p.text(pt(129.0, 191.0), Align2::RIGHT_CENTER, "AUTO AC/DC", FontId::proportional(4.8 * k), Color32::from_rgb(0xe2, 0xa4, 0x1e));
+        p.text(pt(34.0, 203.0), Align2::CENTER_CENTER, "A mA", FontId::proportional(6.8 * k), Color32::WHITE);
+        p.text(pt(75.0, 212.0), Align2::CENTER_CENTER, "COM", FontId::proportional(6.8 * k), Color32::WHITE);
+        p.text(pt(116.0, 203.0), Align2::CENTER_CENTER, "V Ω", FontId::proportional(6.8 * k), Color32::WHITE);
+        p.text(pt(34.0, 247.0), Align2::CENTER_CENTER, "10A FUSED", FontId::proportional(4.6 * k), Color32::from_gray(175));
+        p.text(pt(116.0, 247.0), Align2::CENTER_CENTER, "600V CAT II", FontId::proportional(4.6 * k), Color32::from_gray(175));
+    }
+
+    // 3 giắc cắm bọc bảo vệ (shrouded banana jacks)
+    let amp_active = disp.powered && disp.active_mode == VomActiveMode::Amp;
+    let vohm_active = disp.powered && disp.active_mode != VomActiveMode::Amp;
+    for (idx, ring_col, active) in [
+        (0u8, Color32::from_rgb(0xd4, 0x36, 0x2c), amp_active),
+        (1u8, Color32::from_rgb(0xd8, 0xdc, 0xe2), disp.powered),
+        (2u8, Color32::from_rgb(0xd4, 0x36, 0x2c), vohm_active),
+    ] {
+        if let Some(lp) = vom_pin_pos(idx) {
+            let c = rect.min + lp.to_vec2() * k;
+            if active {
+                p.circle_stroke(c, 13.5 * k, Stroke::new(1.1 * k, Color32::from_rgba_unmultiplied(0xe2, 0xa4, 0x1e, 140)));
+            }
+            p.circle_filled(c, 11.8 * k, ring_col);
+            p.circle_filled(c, 8.2 * k, Color32::from_rgb(0x14, 0x16, 0x1a));
+            p.circle_stroke(c, 5.4 * k, Stroke::new(1.2 * k, Color32::from_rgb(0x88, 0x8e, 0x98)));
+            p.circle_filled(c, 2.2 * k, Color32::from_rgb(0x0b, 0x0c, 0x0e));
+        }
+    }
+
+    let over_ctrl = pwr_resp.hovered()
+        || sel_resp.hovered()
+        || pwr_resp.is_pointer_button_down_on()
+        || sel_resp.is_pointer_button_down_on();
+    (pwr_resp.clicked(), sel_resp.clicked(), over_ctrl)
 }
